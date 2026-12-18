@@ -30,10 +30,10 @@ sys.path.insert(0, str(ROOT_DIR))
 
 from kr_agent import (
     BaseStrategy,
-    KR1Catalog,
     KRBridge,
     StaticMapAnalyzer,
     StrategyRunner,
+    get_catalog,
     launch_game,
     render_map_png,
     render_map_reading_guide,
@@ -118,20 +118,24 @@ def _score_tuple(d: dict) -> tuple[int, int, int, int]:
 
 def render_batch_summary(reports: list, baseline: dict[int, dict] | None = None) -> str:
     lines = ["### Batch Summary"]
+    pt_ids = {pid for r in reports for pid in (r.power_telemetry or {}).keys()}
+    offense_id = "fire_rain" if ("fire_rain" in pt_ids or "lightning" not in pt_ids) else "lightning"
+    offense_col = "FireRain" if offense_id == "fire_rain" else "Lightning"
     if baseline:
         lines.append(
-            "| Level | Result | Stars | Lives | Wave | GameTime | AvgGold | FireRain | Leaks | vs Baseline |"
+            f"| Level | Result | Stars | Lives | Wave | GameTime | AvgGold | {offense_col} | Leaks | vs Baseline |"
         )
         lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |")
     else:
-        lines.append("| Level | Result | Stars | Lives | Wave | GameTime | AvgGold | FireRain | Leaks |")
+        lines.append(f"| Level | Result | Stars | Lives | Wave | GameTime | AvgGold | {offense_col} | Leaks |")
         lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
 
     for r in reports:
         d = r.to_dict()
         res_str = "ABORTED" if d.get("aborted_reason") else ("VICTORY" if d["victory"] else "DEFEAT")
-        fr_casts = d.get("power_telemetry", {}).get("fire_rain", {}).get("casts", 0)
-        fr_idle = d.get("power_telemetry", {}).get("fire_rain", {}).get("idle_ready_pct", 0)
+        off_stats = d.get("power_telemetry", {}).get(offense_id, {})
+        fr_casts = off_stats.get("casts", 0)
+        fr_idle = off_stats.get("idle_ready_pct", 0)
         leaks_cnt = len(d.get("leaks", []))
         stalled = [
             f"W{ws['wave']}({ws['duration_s']:.0f}s)"
@@ -169,6 +173,12 @@ def render_batch_summary(reports: list, baseline: dict[int, dict] | None = None)
 def main() -> int:
     parser = argparse.ArgumentParser(description="Kingdom Rush High-Speed Strategy Runner & Map Dumper")
     parser.add_argument("strategy", nargs="?", help="Path to Python strategy script (omit if using --dump-map)")
+    parser.add_argument(
+        "--game",
+        choices=["kr1", "kr3"],
+        default="kr1",
+        help="Game version profile: kr1=Kingdom Rush (default), kr3=Kingdom Rush Origins",
+    )
     parser.add_argument("--level", type=int, default=None, help="Single level index to run (e.g. 1, 2, ...)")
     parser.add_argument("--levels", type=str, default=None, help="Comma-separated list of levels (e.g. 1,2,3)")
     parser.add_argument("--mode", type=int, default=1, help="Game mode: 1=Campaign, 2=Heroic, 3=Iron, 4=Endless")
@@ -182,7 +192,7 @@ def main() -> int:
     parser.add_argument("--keep-open", action="store_true", help="Do not quit the game process after finishing")
     parser.add_argument("--dump-map", action="store_true", help="Dump StaticMapSummary JSON for the target level(s) and exit")
     parser.add_argument("--dump-meta", action="store_true", help="Dump save-slot stars, upgrades, and unlocked heroes and exit")
-    parser.add_argument("--print-catalog", action="store_true", help="Print the KR1Catalog tower/upgrade/hero reference and exit")
+    parser.add_argument("--print-catalog", action="store_true", help="Print the selected game's catalog reference and exit")
     parser.add_argument("--hero", type=str, default=None, help="In-memory hero override (e.g. hero_gerald, hero_alleria, or none)")
     parser.add_argument(
         "--upgrades",
@@ -215,7 +225,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    catalog = KR1Catalog()
+    catalog = get_catalog(args.game)
     if args.print_catalog:
         print(catalog.render_prompt_reference())
         return 0
@@ -253,7 +263,7 @@ def main() -> int:
 
     proc = None
     if not args.attach:
-        proc = launch_game(port=args.port, windowed=True, width=960, height=540)
+        proc = launch_game(game=args.game, port=args.port, windowed=True, width=960, height=540)
 
     exit_code = 0
     try:
@@ -301,9 +311,19 @@ def main() -> int:
                             "unlocked_level": meta.get("unlocked_level", 0),
                             "unlocked_heroes": meta.get("unlocked_heroes", []),
                         }
+                        for extra_key in (
+                            "budget_mode",
+                            "slot_total_stars",
+                            "slot_unlocked_level",
+                            "spent_stars",
+                            "selected_hero",
+                        ):
+                            if extra_key in meta:
+                                summary["meta_state"][extra_key] = meta[extra_key]
 
-                    map_file = out_root / f"map_L{lvl:02d}_m{args.mode}_d{args.diff}.json"
-                    png_file = out_root / f"map_L{lvl:02d}_m{args.mode}_d{args.diff}.png"
+                    game_tag = "" if args.game == "kr1" else f"{args.game}_"
+                    map_file = out_root / f"map_{game_tag}L{lvl:02d}_m{args.mode}_d{args.diff}.json"
+                    png_file = out_root / f"map_{game_tag}L{lvl:02d}_m{args.mode}_d{args.diff}.png"
                     render_map_png(analyzer, png_file)
                     summary["map_image_path"] = str(png_file)
                     map_file.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -311,11 +331,22 @@ def main() -> int:
                     up_tot = sum(int(v) for v in up.values()) if up else 0
                     meta_tag = ""
                     if meta:
-                        meta_tag = (
-                            f", slot_stars={meta.get('total_stars', 0)}, "
-                            f"unlocked_lv={meta.get('unlocked_level', 0)}, "
-                            f"unlocked_heroes={meta.get('unlocked_heroes', [])}"
-                        )
+                        if args.game == "kr1":
+                            meta_tag = (
+                                f", slot_stars={meta.get('total_stars', 0)}, "
+                                f"unlocked_lv={meta.get('unlocked_level', 0)}, "
+                                f"unlocked_heroes={meta.get('unlocked_heroes', [])}"
+                            )
+                        else:
+                            meta_tag = (
+                                f", slot_stars={meta.get('slot_total_stars', meta.get('total_stars', 0))}, "
+                                f"budget_stars={meta.get('total_stars', 0)}, "
+                                f"budget_mode={meta.get('budget_mode', 'slot')}, "
+                                f"unlocked_lv={meta.get('unlocked_level', 0)}, "
+                                f"unlocked_heroes={meta.get('unlocked_heroes', [])}, "
+                                f"selected_hero={meta.get('selected_hero')}, "
+                                f"spent_stars={meta.get('spent_stars', 0)}"
+                            )
                     print(
                         f"=== Level {lvl} ({summary['level_name']}) | gold={summary['initial_gold']}g, "
                         f"lives={summary['initial_lives']}, waves={summary['wave_total']}, "
@@ -323,6 +354,17 @@ def main() -> int:
                         f"upgrades={up}(total={up_tot}){meta_tag} ===",
                         flush=True,
                     )
+                    if args.game != "kr1":
+                        pb_brief = [
+                            f"s{pb.get('slot_id')}={pb.get('template_name')}(L{pb.get('level', 1)})"
+                            for pb in summary.get("prebuilt_towers", [])
+                        ]
+                        print(
+                            f"game={args.game}, max_upgrade_level={summary.get('max_upgrade_level')}, "
+                            f"locked_towers={summary.get('locked_towers', [])}, "
+                            f"prebuilt_towers={pb_brief}",
+                            flush=True,
+                        )
                     print("\n--- Visual Map & Reading Guide ---", flush=True)
                     print(render_map_reading_guide(summary, png_file), flush=True)
                     print(f"Full JSON saved to: {map_file}\n", flush=True)
@@ -341,7 +383,8 @@ def main() -> int:
 
                 for lvl in levels:
                     strategy = load_strategy(strategy_path)
-                    run_dir = out_root / f"{ts}_L{lvl:02d}_{strategy_path.stem}"
+                    run_tag = "" if args.game == "kr1" else f"{args.game}_"
+                    run_dir = out_root / f"{ts}_{run_tag}L{lvl:02d}_{strategy_path.stem}"
                     run_dir.mkdir(parents=True, exist_ok=True)
                     report = runner.run_level(
                         strategy,

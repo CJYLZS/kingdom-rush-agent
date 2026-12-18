@@ -19,9 +19,26 @@ _CATEGORY_ALIASES: dict[str, tuple[str, ...]] = {
     "barrack": ("barrack", "barracks", "tower_build_barrack"),
     "barracks": ("barrack", "barracks", "tower_build_barrack"),
     "mage": ("mage", "tower_build_mage"),
-    "artillery": ("engineer", "artillery", "bombard", "tower_build_engineer"),
-    "engineer": ("engineer", "artillery", "bombard", "tower_build_engineer"),
+    # KR1: engineer/artillery/bfg/tesla; KR3: rock_thrower / druid / entwood.
+    "artillery": (
+        "engineer", "artillery", "bombard", "tower_build_engineer",
+        "rock_thrower", "druid", "entwood", "tower_build_rock_thrower",
+    ),
+    "engineer": (
+        "engineer", "artillery", "bombard", "tower_build_engineer",
+        "rock_thrower", "druid", "entwood", "tower_build_rock_thrower",
+    ),
+    "rock_thrower": (
+        "rock_thrower", "tower_build_rock_thrower", "druid", "artillery", "engineer",
+    ),
+    "druid": (
+        "rock_thrower", "tower_build_rock_thrower", "druid", "artillery", "engineer",
+    ),
+    "artillery_rock": ("rock_thrower", "tower_build_rock_thrower", "druid"),
 }
+
+# Offensive global spells exposed by adapters across versions.
+_OFFENSIVE_POWER_IDS: tuple[str, ...] = ("fire_rain", "lightning")
 
 
 @dataclass
@@ -65,6 +82,35 @@ class ActionAPI:
             "message": res.message,
         })
         return res
+
+    @staticmethod
+    def _cluster_lead(cluster: dict[str, Any], lead_pct: float) -> float:
+        """Reduce the movement lead when most targets are blocked by soldiers."""
+        blocked_ratio = float(cluster.get("blocked_count", 0)) / max(1, int(cluster.get("count", 1)))
+        return float(lead_pct) * (1.0 - 0.8 * blocked_ratio)
+
+    def _select_offensive_power(self) -> str:
+        """Pick the offensive global spell present in the latest raw state.
+
+        KR1 exposes ``fire_rain``; KR3 exposes ``lightning`` (with
+        ``fire_rain`` kept as an adapter alias).  When both are present, a
+        ready one wins; otherwise canonical order is preserved.
+        """
+        powers = list((self._latest_raw_state or {}).get("powers", []) or [])
+        present = {
+            str(p.get("id", "")): p
+            for p in powers
+            if str(p.get("id", "")) in _OFFENSIVE_POWER_IDS
+        }
+        if not present:
+            return "fire_rain"
+        for pid in _OFFENSIVE_POWER_IDS:
+            if pid in present and bool(present[pid].get("ready")):
+                return pid
+        for pid in _OFFENSIVE_POWER_IDS:
+            if pid in present:
+                return pid
+        return "fire_rain"
 
     def _find_slot_upgrades(self, slot_id: str) -> list[dict[str, Any]]:
         if not self._latest_raw_state:
@@ -174,13 +220,77 @@ class ActionAPI:
 
     def cast_fire_rain_on_cluster(self, cluster: dict[str, Any], lead_pct: float = 3.5) -> ActionResult:
         """Convenience helper: target an enemy cluster with automatic movement lead offset."""
-        blocked_ratio = cluster.get("blocked_count", 0) / max(1, cluster.get("count", 1))
         # Reduce lead offset if most enemies in the cluster are stalled by soldiers
-        effective_lead = lead_pct * (1.0 - 0.8 * blocked_ratio)
+        effective_lead = self._cluster_lead(cluster, lead_pct)
         return self.cast_fire_rain(
             int(cluster["path_id"]),
             float(cluster["avg_progress_pct"]),
             lead_pct=effective_lead,
+        )
+
+    def cast_offensive_power(
+        self, path_id: int, progress_pct: float, lead_pct: float = 0.0
+    ) -> ActionResult:
+        """Cast the current game's offensive global spell (KR1 fire_rain / KR3 lightning).
+
+        The spell id is resolved from the latest snapshot's ``powers`` list so
+        strategies do not have to hardcode the game version.
+        """
+        target_pct = max(5.0, min(89.5, float(progress_pct) + float(lead_pct)))
+        power_id = self._select_offensive_power()
+        args = {
+            "path_id": path_id,
+            "progress_pct": round(target_pct, 1),
+            "power_id": power_id,
+        }
+        try:
+            wx, wy = self._static_map.progress_to_world(int(path_id), target_pct)
+        except ValueError as exc:
+            return self._record(
+                "cast_offensive_power",
+                {"path_id": path_id, "progress_pct": progress_pct, "lead_pct": lead_pct, "power_id": power_id},
+                ActionResult(False, "INVALID_POS", str(exc)),
+            )
+        raw = self._adapter.act_cast_power(power_id, wx, wy)
+        return self._record("cast_offensive_power", args, ActionResult.from_raw(raw))
+
+    def cast_offensive_power_on_cluster(
+        self, cluster: dict[str, Any], lead_pct: float = 3.5
+    ) -> ActionResult:
+        """Cast the offensive global spell on a snapshot enemy cluster."""
+        return self.cast_offensive_power(
+            int(cluster["path_id"]),
+            float(cluster["avg_progress_pct"]),
+            lead_pct=self._cluster_lead(cluster, lead_pct),
+        )
+
+    def cast_hero_spell(self, path_id: int, progress_pct: float, lead_pct: float = 0.0) -> ActionResult:
+        """Cast the selected hero's ultimate via the generic ``hero_spell`` power (KR3)."""
+        target_pct = max(5.0, min(89.5, float(progress_pct) + float(lead_pct)))
+        args = {
+            "path_id": path_id,
+            "progress_pct": round(target_pct, 1),
+            "power_id": "hero_spell",
+        }
+        try:
+            wx, wy = self._static_map.progress_to_world(int(path_id), target_pct)
+        except ValueError as exc:
+            return self._record(
+                "cast_hero_spell",
+                {"path_id": path_id, "progress_pct": progress_pct, "lead_pct": lead_pct, "power_id": "hero_spell"},
+                ActionResult(False, "INVALID_POS", str(exc)),
+            )
+        raw = self._adapter.act_cast_power("hero_spell", wx, wy)
+        return self._record("cast_hero_spell", args, ActionResult.from_raw(raw))
+
+    def cast_hero_spell_on_cluster(
+        self, cluster: dict[str, Any], lead_pct: float = 3.5
+    ) -> ActionResult:
+        """Cast the hero's ultimate on a snapshot enemy cluster."""
+        return self.cast_hero_spell(
+            int(cluster["path_id"]),
+            float(cluster["avg_progress_pct"]),
+            lead_pct=self._cluster_lead(cluster, lead_pct),
         )
 
     def spawn_reinforcements(self, path_id: int, progress_pct: float) -> ActionResult:

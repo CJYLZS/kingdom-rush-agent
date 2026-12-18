@@ -15,7 +15,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any
 
-from .catalog.base import GameCatalog
+from .catalog.base import GameCatalog, tower_family
 
 
 def _round1(val: float) -> float:
@@ -546,6 +546,7 @@ class ObservationBuilder:
                 "slot_id": sid,
                 "template": t.get("template_name"),
                 "type": t.get("tower_type"),
+                "family": tower_family(t),
                 "level": int(t.get("level", 0)),
                 "spent": int(t.get("spent", 0)),
                 "can_be_sold": bool(t.get("can_be_sold", False)),
@@ -671,6 +672,35 @@ class ObservationBuilder:
             hero_spec = None
             if self.catalog and hasattr(self.catalog, "get_heroes"):
                 hero_spec = self.catalog.get_heroes().get(tmpl_name)
+            active_skill = hero_raw.get("active_skill")
+            if active_skill is None:
+                # KR3 exposes the hero ultimate as the third global power
+                # (`hero_spell`); mirror its live ready/cooldown state here so
+                # version-agnostic strategies can read hero.active_skill.
+                hero_spell_power = next(
+                    (p for p in raw_state.get("powers", []) if p.get("id") == "hero_spell"),
+                    None,
+                )
+                if hero_spell_power is not None:
+                    ctx = hero_raw.get("ultimate") or hero_spell_power.get("hero_spell") or {}
+                    active_skill = {
+                        "id": "hero_spell",
+                        "power_id": "hero_spell",
+                        "key": ctx.get("key"),
+                        "name": ctx.get("key"),
+                        "controller": ctx.get("controller_name"),
+                        "pointer_style": ctx.get("pointer_style") or ctx.get("target_type") or "point",
+                        "ready": bool(hero_spell_power.get("ready", False)),
+                        "mode": hero_spell_power.get("mode", "locked"),
+                        "locked": bool(hero_spell_power.get("locked", False)),
+                        "disabled": bool(hero_spell_power.get("disabled", False)),
+                        "cooldown_total": _round1(
+                            hero_spell_power.get("cooldown_total", ctx.get("cooldown") or 0.0)
+                        ),
+                        "cooldown_remaining": _round1(hero_spell_power.get("cooldown_remaining", 0.0)),
+                        "can_fire": bool(ctx.get("can_fire", False)),
+                        "skill_level": ctx.get("skill_level"),
+                    }
             hero_summary = {
                 "template": tmpl_name,
                 "level": int(hero_raw.get("level", 1)),
@@ -686,7 +716,7 @@ class ObservationBuilder:
                 "role": hero_spec.role if hero_spec else "tank",
                 "can_hit_flying": hero_spec.can_hit_flying if hero_spec else False,
                 "is_ranged": hero_spec.is_ranged if hero_spec else False,
-                "active_skill": hero_raw.get("active_skill"),
+                "active_skill": active_skill,
             }
             if hero_raw.get("rally_pos"):
                 rx, ry = float(hero_raw["rally_pos"][0]), float(hero_raw["rally_pos"][1])

@@ -170,11 +170,19 @@ class RunReport:
                 )
             lines.append(f"- Powers: {', '.join(p_parts)}")
         if self.fire_rain_casts:
-            fr_brief = [
-                f"W{c['wave']:02d}@{c['tick_ts']:.0f}s(P{c['path_id']}@{c['progress_pct']:.0f}%->{c['hp_removed']:.0f}hp/{c['kills']}k)"
-                for c in self.fire_rain_casts
-            ]
-            lines.append(f"- Fire Rain Log: {', '.join(fr_brief)}")
+            only_fire = all(
+                str(c.get("power_id", "fire_rain")) == "fire_rain" for c in self.fire_rain_casts
+            )
+            label = "Fire Rain Log" if only_fire else "Power Cast Log"
+            fr_brief = []
+            for c in self.fire_rain_casts:
+                pid_c = str(c.get("power_id", "fire_rain"))
+                tag = "" if pid_c == "fire_rain" else f"{pid_c}:"
+                fr_brief.append(
+                    f"W{c['wave']:02d}@{c['tick_ts']:.0f}s({tag}P{c['path_id']}@{c['progress_pct']:.0f}%"
+                    f"->{c['hp_removed']:.0f}hp/{c['kills']}k)"
+                )
+            lines.append(f"- {label}: {', '.join(fr_brief)}")
         if self.barrack_telemetry:
             b_parts = [
                 f"s{sid}(alive={st['avg_alive_pct']}%, wiped={st['wiped_out_pct']}%)"
@@ -243,9 +251,15 @@ class RunReport:
                 act_str = f" | built/up={acts_w}" if acts_w else ""
                 fr_w = ws.get("fire_rain_casts", 0)
                 fr_str = f" | FR={fr_w}" if fr_w else ""
+                pwr_w = ws.get("power_casts")
+                pwr_str = (
+                    " | PWR=" + ",".join(f"{k}:{v}" for k, v in sorted(pwr_w.items()))
+                    if pwr_w
+                    else ""
+                )
                 lines.append(
                     f"  - W{ws['wave']:02d} (dur={dur_str}, lives={ws['lives']}, gold={ws['gold']}g, "
-                    f"empty={ws.get('empty_slots', '?')}){leak_str}{spawn_str}{act_str}{fr_str}"
+                    f"empty={ws.get('empty_slots', '?')}){leak_str}{spawn_str}{act_str}{fr_str}{pwr_str}"
                 )
         if self.battle_map_path:
             lines.append(
@@ -397,6 +411,7 @@ class StrategyRunner:
 
         # Power telemetry (while enemies are active on field)
         power_ready_samples: dict[str, int] = {}
+        power_seen_ids: set[str] = set()
         power_active_samples = 0
 
         # Barrack survival telemetry: sid -> [alive_sum, max_sum, wiped_cnt, samples]
@@ -408,6 +423,7 @@ class StrategyRunner:
         wave_leaks: dict[int, dict[str, int]] = {}
         wave_actions: dict[int, list[str]] = {}
         wave_fr_casts: dict[int, int] = {}
+        wave_power_casts: dict[int, dict[str, int]] = {}
 
         # Gold idle streak detection (>=120g for >=20s without build/upgrade)
         gold_idle_streaks: list[dict[str, Any]] = []
@@ -421,7 +437,7 @@ class StrategyRunner:
 
         # Fire rain effectiveness tracking: pending evaluations 3.5s after cast
         pending_fr: list[dict[str, Any]] = []
-        fr_results: list[tuple[float, int]] = []  # (hp_removed, kills)
+        cast_results: dict[str, list[tuple[float, int]]] = {}  # power_id -> [(hp_removed, kills)]
         fire_rain_casts: list[dict[str, Any]] = []
         has_hero = False
 
@@ -459,6 +475,10 @@ class StrategyRunner:
             raw_state = self.bridge.get_raw_state()
             api.bind_raw_state(raw_state)
             snapshot = obs_builder.build_snapshot(raw_state)
+            for p_seen in snapshot.get("powers", []):
+                pid_seen = str(p_seen.get("id", ""))
+                if pid_seen:
+                    power_seen_ids.add(pid_seen)
             macro = snapshot["macro"]
             final_macro = macro
             final_towers = {t["slot_id"]: t for t in snapshot.get("towers", [])}
@@ -521,12 +541,14 @@ class StrategyRunner:
                                 kills += 1
                             elif hp_after < hp_before:
                                 hp_removed += hp_before - hp_after
-                        fr_results.append((hp_removed, kills))
+                        cast_pid = str(pfr.get("power_id", "fire_rain"))
+                        cast_results.setdefault(cast_pid, []).append((hp_removed, kills))
                         fire_rain_casts.append({
                             "wave": pfr["wave"],
                             "tick_ts": round(pfr["cast_ts"], 1),
                             "path_id": pfr["path_id"],
                             "progress_pct": round(pfr["progress_pct"], 1),
+                            "power_id": cast_pid,
                             "hp_removed": round(hp_removed, 0),
                             "kills": kills,
                         })
@@ -712,24 +734,34 @@ class StrategyRunner:
                             f"s{args_e.get('slot_id')}->{args_e.get('tower_type') or args_e.get('target') or 'up'}"
                         )
                         wave_actions.setdefault(wave, []).append(label)
-                    elif act_n == "cast_fire_rain":
-                        wave_fr_casts[wave] = wave_fr_casts.get(wave, 0) + 1
-                        fr_pid = int(args_e.get("path_id", 1))
-                        fr_pct = float(args_e.get("progress_pct", 50.0))
-                        targets: dict[int, float] = {}
-                        for e in raw_state.get("enemies", []):
-                            if int(e.get("path_id", 1)) == fr_pid:
-                                epct = analyzer.node_to_progress(fr_pid, int(e.get("node_idx", 1)))
-                                if abs(epct - fr_pct) <= 14.0:
-                                    targets[int(e["id"])] = float(e.get("hp", 0.0))
-                        pending_fr.append({
-                            "wave": wave,
-                            "cast_ts": tick_ts,
-                            "path_id": fr_pid,
-                            "progress_pct": fr_pct,
-                            "eval_ts": tick_ts + 3.5,
-                            "targets": targets,
-                        })
+                    elif act_n in ("cast_fire_rain", "cast_offensive_power", "cast_hero_spell"):
+                        cast_pid = str(
+                            args_e.get("power_id")
+                            or ("hero_spell" if act_n == "cast_hero_spell" else "fire_rain")
+                        )
+                        if cast_pid == "fire_rain":
+                            wave_fr_casts[wave] = wave_fr_casts.get(wave, 0) + 1
+                        else:
+                            pwc = wave_power_casts.setdefault(wave, {})
+                            pwc[cast_pid] = pwc.get(cast_pid, 0) + 1
+                        if act_n != "cast_hero_spell":
+                            fr_pid = int(args_e.get("path_id", 1))
+                            fr_pct = float(args_e.get("progress_pct", 50.0))
+                            targets: dict[int, float] = {}
+                            for e in raw_state.get("enemies", []):
+                                if int(e.get("path_id", 1)) == fr_pid:
+                                    epct = analyzer.node_to_progress(fr_pid, int(e.get("node_idx", 1)))
+                                    if abs(epct - fr_pct) <= 14.0:
+                                        targets[int(e["id"])] = float(e.get("hp", 0.0))
+                            pending_fr.append({
+                                "wave": wave,
+                                "cast_ts": tick_ts,
+                                "power_id": cast_pid,
+                                "path_id": fr_pid,
+                                "progress_pct": fr_pct,
+                                "eval_ts": tick_ts + 3.5,
+                                "targets": targets,
+                            })
 
             time.sleep(self.poll_interval_s)
 
@@ -752,6 +784,8 @@ class StrategyRunner:
                 ws["build_upgrade_actions"] = wave_actions[w_idx]
             if w_idx in wave_fr_casts:
                 ws["fire_rain_casts"] = wave_fr_casts[w_idx]
+            if w_idx in wave_power_casts:
+                ws["power_casts"] = wave_power_casts[w_idx]
 
         duration_wall = time.monotonic() - wall_start
         self.bridge.set_time_scale(1)
@@ -761,16 +795,21 @@ class StrategyRunner:
         by_action: dict[str, int] = {}
         failed_by_code: dict[str, int] = {}
         failed_details: list[dict[str, Any]] = []
-        power_casts: dict[str, int] = {"fire_rain": 0, "reinforcements": 0}
+        power_casts: dict[str, int] = {}
         for a in api.action_log:
             act_name = str(a.get("action", "unknown"))
             if a.get("ok"):
                 ok_count += 1
                 by_action[act_name] = by_action.get(act_name, 0) + 1
                 if act_name == "cast_fire_rain":
-                    power_casts["fire_rain"] += 1
+                    power_casts["fire_rain"] = power_casts.get("fire_rain", 0) + 1
+                elif act_name == "cast_offensive_power":
+                    cast_pid = str((a.get("args") or {}).get("power_id") or "fire_rain")
+                    power_casts[cast_pid] = power_casts.get(cast_pid, 0) + 1
+                elif act_name == "cast_hero_spell":
+                    power_casts["hero_spell"] = power_casts.get("hero_spell", 0) + 1
                 elif act_name == "spawn_reinforcements":
-                    power_casts["reinforcements"] += 1
+                    power_casts["reinforcements"] = power_casts.get("reinforcements", 0) + 1
             else:
                 code = str(a.get("code", "UNKNOWN"))
                 failed_by_code[code] = failed_by_code.get(code, 0) + 1
@@ -813,7 +852,7 @@ class StrategyRunner:
         }
 
         power_telemetry: dict[str, Any] = {}
-        for pid in sorted(set(power_casts.keys()) | set(power_ready_samples.keys())):
+        for pid in sorted(set(power_casts.keys()) | set(power_ready_samples.keys()) | power_seen_ids):
             idle_pct = (
                 round(100.0 * power_ready_samples.get(pid, 0) / power_active_samples, 1)
                 if power_active_samples > 0
@@ -823,9 +862,10 @@ class StrategyRunner:
                 "casts": power_casts.get(pid, 0),
                 "idle_ready_pct": idle_pct,
             }
-            if pid == "fire_rain" and fr_results:
-                entry_p["avg_hp_removed"] = round(sum(x[0] for x in fr_results) / len(fr_results), 1)
-                entry_p["avg_kills"] = round(sum(x[1] for x in fr_results) / len(fr_results), 2)
+            results = cast_results.get(pid) or []
+            if results:
+                entry_p["avg_hp_removed"] = round(sum(x[0] for x in results) / len(results), 1)
+                entry_p["avg_kills"] = round(sum(x[1] for x in results) / len(results), 2)
             power_telemetry[pid] = entry_p
 
         barrack_telemetry: dict[str, Any] = {}

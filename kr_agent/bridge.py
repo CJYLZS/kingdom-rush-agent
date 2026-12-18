@@ -11,7 +11,30 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_GAME_EXE = Path(r"D:\tools\steam\steamapps\common\Kingdom Rush\Kingdom Rush.exe")
+KR3_GAME_EXE = Path(
+    r"D:\tools\steam\steamapps\common\Kingdom Rush Origins\Kingdom Rush Origins.exe"
+)
 DEFAULT_LUA_DIR = Path(__file__).resolve().parent.parent / "lua"
+
+# Per-game launch profiles. `game="kr1"` remains the default for backward compatibility.
+GAME_PROFILES: dict[str, dict[str, Any]] = {
+    "kr1": {
+        "title": "Kingdom Rush",
+        "game": "kr1",
+        "exe": DEFAULT_GAME_EXE,
+        "game_exe": DEFAULT_GAME_EXE,
+        "steam_app_id": "246420",
+        "adapter": "kr1_adapter",
+    },
+    "kr3": {
+        "title": "Kingdom Rush Origins",
+        "game": "kr3",
+        "exe": KR3_GAME_EXE,
+        "game_exe": KR3_GAME_EXE,
+        "steam_app_id": "816340",
+        "adapter": "kr3_adapter",
+    },
+}
 
 
 class KRBridgeError(RuntimeError):
@@ -19,9 +42,10 @@ class KRBridgeError(RuntimeError):
 
 
 def launch_game(
-    game_exe: str | Path = DEFAULT_GAME_EXE,
+    game_exe: str | Path | None = None,
     lua_dir: str | Path = DEFAULT_LUA_DIR,
     *,
+    game: str = "kr1",
     port: int = 17777,
     level: int | None = None,
     mode: int = 1,
@@ -31,7 +55,20 @@ def launch_game(
     height: int = 720,
     extra_args: list[str] | None = None,
 ) -> subprocess.Popen:
-    """Launch Kingdom Rush with -custom_script kr_bridge (non-invasive)."""
+    """Launch a Kingdom Rush game with -custom_script kr_bridge (non-invasive).
+
+    ``game`` selects one of :data:`GAME_PROFILES` (``"kr1"`` by default, or
+    ``"kr3"`` for Kingdom Rush Origins).  An explicit ``game_exe`` still
+    overrides the profile's default executable.  ``SteamAppId`` and
+    ``KR_ADAPTER`` are derived from the selected profile.
+    """
+    game_key = str(game).strip().lower()
+    profile = GAME_PROFILES.get(game_key)
+    if profile is None:
+        known = ", ".join(sorted(GAME_PROFILES))
+        raise ValueError(f"Unknown Kingdom Rush game profile: {game!r} (expected one of: {known})")
+    if game_exe is None:
+        game_exe = profile["exe"]
     game_exe = Path(game_exe)
     lua_dir = Path(lua_dir)
     if not game_exe.is_file():
@@ -50,7 +87,8 @@ def launch_game(
 
     env = os.environ.copy()
     env["KR_BRIDGE_PORT"] = str(port)
-    env.setdefault("SteamAppId", "246420")
+    env["SteamAppId"] = str(profile["steam_app_id"])
+    env["KR_ADAPTER"] = str(profile["adapter"])
 
     return subprocess.Popen(cmd, cwd=str(lua_dir), env=env)
 
@@ -233,6 +271,18 @@ class KRBridge:
 
     def act_cast_power(self, power_id: str, x: float, y: float) -> dict[str, Any]:
         return self.call("act_cast_power", {"power_id": str(power_id), "x": float(x), "y": float(y)})
+
+    def act_cast_hero_spell(self, x: float, y: float) -> dict[str, Any]:
+        """KR3: cast the third global power (the selected hero's active ultimate)."""
+        return self.call("act_cast_power", {"power_id": "hero_spell", "x": float(x), "y": float(y)})
+
+    def cast_hero_spell(self, x: float, y: float) -> dict[str, Any]:
+        """Alias for :meth:`act_cast_hero_spell` (KR3 hero_spell RPC convenience)."""
+        return self.act_cast_hero_spell(x, y)
+
+    def cast_power(self, power_id: str, x: float, y: float) -> dict[str, Any]:
+        """Alias for :meth:`act_cast_power` accepting the KR3 power ids as well."""
+        return self.act_cast_power(power_id, x, y)
 
     def act_move_hero(self, x: float, y: float) -> dict[str, Any]:
         return self.call("act_move_hero", {"x": float(x), "y": float(y)})

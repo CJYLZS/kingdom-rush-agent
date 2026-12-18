@@ -10,18 +10,12 @@ from __future__ import annotations
 from typing import Any
 
 from kr_agent import ActionAPI
+from kr_agent.catalog.base import tower_family as _classify_tower_family
 
 
 def tower_family(tower: dict[str, Any]) -> str:
     """Normalize a tower dict's type/template into archer|barrack|mage|artillery."""
-    tt = str(tower.get("type") or tower.get("template") or "")
-    if tt in ("engineer", "artillery", "bfg", "tesla") or "engineer" in tt:
-        return "artillery"
-    if tt in ("mage", "arcane", "sorcerer") or "mage" in tt:
-        return "mage"
-    if tt in ("barrack", "paladin", "barbarian") or "barrack" in tt:
-        return "barrack"
-    return "archer"
+    return _classify_tower_family(tower)
 
 
 def base_tower_cost(ttype: str) -> int:

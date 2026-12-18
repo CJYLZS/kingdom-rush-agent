@@ -1,4 +1,4 @@
--- Kingdom Rush (KR1) Non-blocking Local TCP Bridge (NDJSON)
+-- Kingdom Rush (KR1/KR3) Non-blocking Local TCP Bridge (NDJSON)
 -- Loaded via official CLI flag:
 --   "Kingdom Rush.exe" -custom_script kr_bridge
 
@@ -60,6 +60,7 @@ bridge.handlers.ping = function()
 	return {
 		pong = true,
 		kr_game = KR_GAME,
+		adapter = bridge.adapter_name,
 		version = version and version.string or "unknown",
 		port = BRIDGE_PORT,
 	}
@@ -319,14 +320,43 @@ end
 -- Expose globally for future Phase 2/3 extension modules
 KR_BRIDGE = bridge
 
--- Load game-version adapter (KR1 by default; swap via KR_ADAPTER env var for KR2/KR3)
-local adapter_name = os.getenv("KR_ADAPTER") or "kr1_adapter"
+-- Load game-version adapter.
+-- Priority: explicit KR_ADAPTER env > "<KR_GAME>_adapter" (e.g. kr3_adapter) > kr1_adapter fallback.
+local env_adapter = os.getenv("KR_ADAPTER")
+if env_adapter == "" then
+	env_adapter = nil
+end
+local adapter_name = env_adapter or (tostring(KR_GAME or "") .. "_adapter")
+if adapter_name == "_adapter" then
+	adapter_name = "kr1_adapter"
+end
 local ok_adapter, adapter = pcall(require, adapter_name)
-if ok_adapter and adapter and adapter.register then
-	adapter.register(bridge)
-	print("[kr_bridge] Registered adapter: " .. adapter_name)
-else
+if not (ok_adapter and type(adapter) == "table" and type(adapter.register) == "function") then
 	print("[kr_bridge] Warning: adapter '" .. adapter_name .. "' not loaded: " .. tostring(adapter))
+	if not env_adapter then
+		local fallback_name = "kr1_adapter"
+		if adapter_name ~= fallback_name then
+			local ok_fb, fb = pcall(require, fallback_name)
+			if ok_fb and type(fb) == "table" and type(fb.register) == "function" then
+				adapter_name, adapter, ok_adapter = fallback_name, fb, true
+				print("[kr_bridge] Falling back to adapter: " .. fallback_name)
+			else
+				ok_adapter, adapter = false, fb
+				print("[kr_bridge] Warning: fallback adapter '" .. fallback_name .. "' not loaded: " .. tostring(fb))
+			end
+		end
+	end
+end
+if ok_adapter and adapter and adapter.register then
+	local ok_reg, err_reg = pcall(adapter.register, bridge)
+	if ok_reg then
+		bridge.adapter_name = adapter_name
+		print("[kr_bridge] Registered adapter: " .. adapter_name)
+	else
+		print("[kr_bridge] Warning: adapter '" .. adapter_name .. "' register failed: " .. tostring(err_reg))
+	end
+else
+	bridge.adapter_name = nil
 end
 
 -- Official Kingdom Rush custom_script hook table

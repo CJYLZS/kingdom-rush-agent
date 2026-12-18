@@ -20,6 +20,8 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
+from .catalog.base import tower_family
+
 # High-contrast dark tactical theme
 BG_COLOR = (22, 26, 35, 255)
 PANEL_COLOR = (30, 36, 48, 255)
@@ -42,7 +44,7 @@ TOWER_FAMILY_STYLES: dict[str, tuple[str, tuple[int, int, int]]] = {
     "archer": ("A", (34, 197, 94)),     # Green
     "barrack": ("B", (59, 130, 246)),   # Blue
     "mage": ("M", (168, 85, 247)),      # Purple
-    "engineer": ("T", (249, 115, 22)),  # Orange-red
+    "artillery": ("T", (249, 115, 22)),  # Orange-red
 }
 
 
@@ -80,14 +82,13 @@ def _path_color_name(pid: int) -> str:
 
 
 def _tower_family(tower: dict[str, Any]) -> str:
-    tt = str(tower.get("type") or tower.get("template") or "").lower()
-    if "barrack" in tt or tt in ("paladin", "barbarian"):
-        return "barrack"
-    if "mage" in tt or tt in ("arcane", "sorcerer"):
-        return "mage"
-    if "engineer" in tt or "artillery" in tt or tt in ("bfg", "tesla"):
-        return "engineer"
-    return "archer"
+    """Canonical family (archer|barrack|mage|artillery) for overlay styles.
+
+    Delegates to the shared classifier so KR1 and KR3 tower types
+    (rock_thrower/druid/entwood, arcane/silver, blade/forest,
+    wild_magus/high_elven, faerie_dragon/pixie, ...) never fall through.
+    """
+    return tower_family(tower)
 
 
 def _draw_centered_pill(
@@ -636,7 +637,7 @@ def _render_tactical_png(
     if towers_by_slot is not None:
         for fam, (letter, rgb) in TOWER_FAMILY_STYLES.items():
             draw.ellipse([lx2, ly2 + 1, lx2 + 14, ly2 + 15], fill=(rgb[0], rgb[1], rgb[2], 255), outline=(255, 255, 255, 255))
-            name = {"archer": "Archer(A)", "barrack": "Barrack(B)", "mage": "Mage(M)", "engineer": "Arty(T)"}[fam]
+            name = {"archer": "Archer(A)", "barrack": "Barrack(B)", "mage": "Mage(M)", "artillery": "Arty(T)"}[fam]
             draw.text((lx2 + 18, ly2), name, font=font_legend, fill=(226, 232, 240, 255))
             lx2 += 108
         draw.rectangle([lx2, ly2 + 3, lx2 + 14, ly2 + 13], fill=(239, 68, 68, 200))

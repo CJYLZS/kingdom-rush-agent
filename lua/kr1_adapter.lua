@@ -100,8 +100,33 @@ end
 
 local loadout_override = nil
 local sys_level_hooked = false
+local save_guard_installed = false
+local save_suppressed = 0
+
+local function install_save_guard()
+	if save_guard_installed then
+		return
+	end
+	if not storage then
+		local ok_st, st_mod = pcall(require, "storage")
+		if ok_st then storage = st_mod end
+	end
+	if not storage or type(storage.save_slot) ~= "function" then
+		return
+	end
+	save_guard_installed = true
+	local orig_save_slot = storage.save_slot
+	storage.save_slot = function(st_self, data_table, idx, should_sync, ...)
+		if os.getenv("KR_ALLOW_SAVE") ~= "1" then
+			save_suppressed = save_suppressed + 1
+			return false
+		end
+		return orig_save_slot(st_self, data_table, idx, should_sync, ...)
+	end
+end
 
 local function install_loadout_hook()
+	install_save_guard()
 	if not systems_mod then
 		local ok_s, sm = pcall(require, "systems")
 		if ok_s then systems_mod = sm end

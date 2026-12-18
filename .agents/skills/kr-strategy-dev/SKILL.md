@@ -21,11 +21,14 @@ Kingdom Rush versions.
 
 ## Quick Start (First 60 Seconds — Read This First!)
 
-When assigned a level (e.g. Level `N`, default `--mode 1` Campaign, `--diff 2` Normal):
+When assigned a level (e.g. Level `N`, `--game kr1` or `--game kr3`, default `--mode 1` Campaign, `--diff 2` Normal):
 1. **Recon in 2 commands** (add `--stage-budget` when jumping directly to Level `N > 1` so you get compliant progression stars `(N-1)*3` and `unlocked_level=N` without modifying save files):
    ```bash
-   python -u scripts/run_strategy.py --dump-map --level 5 --mode 1 --diff 2 --stage-budget
-   python -u scripts/run_strategy.py --print-catalog
+   python -u scripts/run_strategy.py --game kr1 --dump-map --level 5 --mode 1 --diff 2 --stage-budget
+   python -u scripts/run_strategy.py --game kr1 --print-catalog
+   # For Kingdom Rush Origins (KR3), pass --game kr3:
+   python -u scripts/run_strategy.py --game kr3 --dump-map --level 2 --mode 1 --diff 2 --stage-budget
+   python -u scripts/run_strategy.py --game kr3 --print-catalog
    ```
    - `--dump-map` prints everything you need: `gold`, `lives`, `waves`, `powers`, `slot_stars`, `unlocked_lv`, `unlocked_heroes`, `max_upgrade_level`, `locked_towers`, `prebuilt_towers`, `coverage_rally`, `Road Flow & Slot Order`, and `map_LXX_mX_dX.png`.
    - **NEVER waste turns reading `decompiled/`, `lua/`, or `kr_agent/` source code** or writing scripts to parse game archives.
@@ -177,12 +180,12 @@ Read the printed Markdown `RunReport` (including `Save Profile`, `Fire Rain Log`
 Every method returns `ActionResult(ok: bool, code: str, message: str, data: dict)`.
 Common failure codes: `INSUFFICIENT_GOLD`, `ON_COOLDOWN`, `LOCKED`, `INVALID_TARGET`, `INVALID_POS`, `OUT_OF_RANGE`, `BUSY`, `HERO_DEAD`, `UNAVAILABLE`.
 
-- `api.build_tower(slot_id, tower_type)` — `tower_type` can be `"archer"`, `"barrack"`, `"mage"`, `"artillery"`, or exact template name.
+- `api.build_tower(slot_id, tower_type)` — `tower_type` can be `"archer"`, `"barrack"`, `"mage"`, `"artillery"` (`"druid"` / `"rock_thrower"` also supported in KR3), or exact template name.
 - `api.upgrade_tower(slot_id, target=None)` — auto-selects linear Lv1->Lv2->Lv3 when `target=None`; pass specialization/skill name (e.g. `"ranger"`, `"tesla"`, `"poison"`) for Lv4/skills.
 - `api.sell_tower(slot_id)` — 100% refund before Wave 1, partial refund after.
 - `api.set_rally_point(slot_id, path_id, progress_pct)` — move barracks rally within its range.
-- `api.cast_fire_rain(path_id, progress_pct, lead_pct=0.0)`
-- `api.cast_fire_rain_on_cluster(cluster, lead_pct=3.5)` — automatically reduces lead offset if enemies are blocked by soldiers.
+- `api.cast_offensive_power(path_id, progress_pct, lead_pct=0.0)` / `api.cast_offensive_power_on_cluster(cluster, lead_pct=3.5)` — version-agnostic offensive power (`fire_rain` in KR1, `lightning` in KR3); KR1 aliases `cast_fire_rain` / `cast_fire_rain_on_cluster` are also available.
+- `api.cast_hero_spell(path_id, progress_pct, lead_pct=0.0)` / `api.cast_hero_spell_on_cluster(cluster, lead_pct=2.0)` — casts the active Hero Spell (`power_3`, e.g. KR3 hero ultimates) when `hero["active_skill"]["ready"]` is true.
 - `api.spawn_reinforcements(path_id, progress_pct)` — spawns 2 blockers on road.
 - `api.move_hero(path_id, progress_pct)`
 - `api.call_next_wave()` — starts Wave 1 or calls next wave early for bonus gold + power cooldown reduction.
