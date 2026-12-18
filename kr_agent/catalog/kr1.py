@@ -9,93 +9,113 @@ KR1_TOWERS: dict[str, TowerSpec] = {
     "tower_archer_1": TowerSpec(
         "tower_archer_1", "Archer Tower Lv1", "archer", 1, 70, "physical", True, 140,
         "Cheap single-target physical DPS; hits flying.",
+        stats="4-6 dmg / 0.8s (~6.3 DPS)",
     ),
     "tower_archer_2": TowerSpec(
         "tower_archer_2", "Marksman Tower Lv2", "archer", 2, 110, "physical", True, 160,
         "Higher fire rate & range; strong vs unarmored & flying.",
+        stats="7-11 dmg / 0.6s (~15.0 DPS)",
     ),
     "tower_archer_3": TowerSpec(
         "tower_archer_3", "Sharpshooter Tower Lv3", "archer", 3, 160, "physical", True, 180,
         "High single-target physical DPS & long range.",
+        stats="10-16 dmg / 0.5s (~26.0 DPS)",
     ),
     "tower_ranger": TowerSpec(
         "tower_ranger", "Rangers Hideout (Lv4)", "archer", 4, 230, "physical", True, 180,
         "Very fast fire rate; Poison Arrows (true DoT ignores armor) & Wrath of the Forest (AoE root/stall).",
         skills=("poison", "thorn"),
+        stats="13-18 dmg / 0.4s (~38.8 DPS)",
     ),
     "tower_musketeer": TowerSpec(
         "tower_musketeer", "Musketeer Garrison (Lv4)", "archer", 4, 230, "physical", True, 210,
         "Extreme range; Sniper Shot (instakill/high burst) & Shrapnel Shot (short-range AoE).",
         skills=("sniper", "shrapnel"),
+        stats="35-65 dmg / 1.5s (~33.3 DPS)",
     ),
     # --- Barracks (blocking/stalling chokepoints) ---
     "tower_barrack_1": TowerSpec(
         "tower_barrack_1", "Militia Barracks Lv1", "barrack", 1, 70, "melee", False, 150,
         "Spawns 3 soldiers to block ground enemies & create kill zones.",
+        stats="3x 50HP, 0% armor, 1-3 dmg, 10s respawn",
     ),
     "tower_barrack_2": TowerSpec(
         "tower_barrack_2", "Footmen Barracks Lv2", "barrack", 2, 110, "melee", False, 150,
         "Tougher soldiers with light armor for stalling.",
+        stats="3x 100HP, 15% armor, 3-4 dmg, 10s respawn",
     ),
     "tower_barrack_3": TowerSpec(
         "tower_barrack_3", "Knights Barracks Lv3", "barrack", 3, 160, "melee", False, 150,
         "Medium-armored knights; strong chokepoint blockers.",
+        stats="3x 150HP, 30% armor, 6-10 dmg, 10s respawn",
     ),
     "tower_paladin": TowerSpec(
         "tower_paladin", "Holy Order Paladins (Lv4)", "barrack", 4, 230, "melee", False, 150,
         "Tankiest blockers (high armor + Healing Light + Holy Strike AoE + Shield of Valor).",
         skills=("healing", "shield", "holystrike"),
+        stats="3x 200HP, 50% armor, 12-18 dmg, 14s respawn",
     ),
     "tower_barbarian": TowerSpec(
         "tower_barbarian", "Barbarian Mead Hall (Lv4)", "barrack", 4, 230, "melee", True, 150,
         "High-DPS melee; Throwing Axes can hit flying enemies; Whirlwind AoE.",
         skills=("throwing", "twister", "dual"),
+        stats="3x 250HP, 0% armor, 16-24 dmg, 10s respawn",
     ),
     # --- Mages (ignores physical armor, counters heavy armor) ---
     "tower_mage_1": TowerSpec(
         "tower_mage_1", "Mage Tower Lv1", "mage", 1, 100, "magic", True, 140,
         "Magic bolts ignore physical armor; hits flying.",
+        stats="9-17 dmg / 1.5s (~8.7 DPS)",
     ),
     "tower_mage_2": TowerSpec(
         "tower_mage_2", "Adept Tower Lv2", "mage", 2, 160, "magic", True, 160,
         "Stronger magic DPS vs armored enemies (Orcs, Dark Knights).",
+        stats="23-43 dmg / 1.5s (~22.0 DPS)",
     ),
     "tower_mage_3": TowerSpec(
         "tower_mage_3", "Wizard Tower Lv3", "mage", 3, 240, "magic", True, 180,
         "High single-target magic burst.",
+        stats="40-74 dmg / 1.5s (~38.0 DPS)",
     ),
     "tower_arcane_wizard": TowerSpec(
         "tower_arcane_wizard", "Arcane Wizard (Lv4)", "mage", 4, 300, "magic", True, 180,
         "Massive magic burst; Death Ray (instakill tough enemies) & Teleport (sends enemies back along path).",
         skills=("disintegrate", "teleport"),
+        stats="76-140 dmg / 2.0s (~54.0 DPS)",
     ),
     "tower_sorcerer": TowerSpec(
         "tower_sorcerer", "Sorcerer Mage (Lv4)", "mage", 4, 300, "magic", True, 180,
         "Curses enemies (halves physical armor + DoT); Summon Elemental (tanky blocker) & Polymorph (sheep).",
         skills=("polymorph", "elemental"),
+        stats="42-78 dmg / 1.5s (~40.0 DPS + armor curse)",
     ),
     # --- Artillery (ground AoE splash, counters swarms) ---
     "tower_engineer_1": TowerSpec(
         "tower_engineer_1", "Dwarven Bombard Lv1", "artillery", 1, 125, "explosion", False, 160,
         "Splash AoE vs ground swarms; ignores half of physical armor; cannot hit flying.",
+        stats="8-15 AoE dmg / 3.0s (~3.8 DPS/target)",
     ),
     "tower_engineer_2": TowerSpec(
         "tower_engineer_2", "Dwarven Artillery Lv2", "artillery", 2, 220, "explosion", False, 160,
         "Stronger AoE splash damage.",
+        stats="20-40 AoE dmg / 3.0s (~10.0 DPS/target)",
     ),
     "tower_engineer_3": TowerSpec(
         "tower_engineer_3", "Dwarven Howitzer Lv3", "artillery", 3, 320, "explosion", False, 180,
         "Heavy AoE splash; great at chokepoints with barracks.",
+        stats="30-60 AoE dmg / 3.0s (~15.0 DPS/target)",
     ),
     "tower_bfg": TowerSpec(
         "tower_bfg", "500mm Big Bertha (Lv4)", "artillery", 4, 400, "explosion", False, 180,
         "Huge AoE; Dragonbreath Launcher (global homing missile, hits flying!) & Cluster Bomb.",
         skills=("missile", "cluster"),
+        stats="50-100 AoE dmg / 3.5s (~21.4 DPS/target)",
     ),
     "tower_tesla": TowerSpec(
         "tower_tesla", "Tesla x104 (Lv4)", "artillery", 4, 375, "explosion", True, 165,
         "Chain lightning HITS FLYING & ground swarms! Overcharge (AoE aura around tower) & Supercharged Bolt.",
         skills=("supercharge", "overcharge"),
+        stats="60-110 chain(3-5) / 2.2s (~38.6 DPS/target)",
     ),
 }
 
@@ -268,8 +288,9 @@ class KR1Catalog:
         ]
         for spec in KR1_TOWERS.values():
             fly = "Air+Ground" if spec.can_hit_flying else "GroundOnly"
+            st = f", {spec.stats}" if spec.stats else ""
             lines.append(
-                f"  - `{spec.template}` ({spec.name}, {spec.price}g, {spec.damage_type}, {fly}, r={spec.range_px}): {spec.role}"
+                f"  - `{spec.template}` ({spec.name}, {spec.price}g, {spec.damage_type}, {fly}, r={spec.range_px}{st}): {spec.role}"
             )
         lines.append("- **Upgrade Trees (Star Costs per Level 1..5)**:")
         for u in KR1_UPGRADES.values():
@@ -287,9 +308,9 @@ class KR1Catalog:
             "  - `tower_elf` / Sylvan Elf Hall (e.g. Level 5): Pre-built special tower that trains ranged/melee Sylvan Elves (check its `upgrades` list in `--dump-map` or `snapshot['towers']`; NOT a standard Lv3 archer and cannot upgrade to Ranger/Musketeer!).",
             "  - `tower_sunray` / Sunray Tower (e.g. Level 9+): Special tower that charges a high-damage laser beam across the map.",
             "  - `tower_sasquash` / Sasquatch Cave (e.g. Level 8): Blocked special slot that frees a tanky Yeti blocker when unblocked.",
-            "- **Player Powers**:",
-            "  - `fire_rain`: High-damage AoE meteor strike (long CD ~60-80s). Save for dense clumps or leaks.",
-            "  - `reinforcements`: Spawns 2 temporary blockers anywhere on road (short CD ~10s). Use frequently to stall leaks or reinforce chokepoints.",
+            "- **Player Powers (base -> upgraded)**:",
+            "  - `fire_rain`: 3 meteors x 30-60 AoE dmg, 80s CD at Lv0; Lv1(+2 meteors=5); Lv2(+scorched earth 10-20/s DoT for 5s); Lv3(60-120/meteor, 70s CD); Lv4(10s scorched earth, 60s CD); Lv5(+global meteors). Save for dense clumps, armored elites, or leaks.",
+            "  - `reinforcements`: Spawns 2 blockers on road (10s CD, 20s lifetime): Lv0 Farmers 40HP(1-2dmg) -> Lv1 60HP(2-4dmg) -> Lv2 80HP/10%armor(3-6dmg) -> Lv3 100HP/20%armor(6-10dmg) -> Lv4 110HP/30%armor + spear(hits flying!).",
             "- **Early Wave Call**: Calling next wave early awards bonus gold and reduces power cooldowns.",
         ])
         return "\n".join(lines)

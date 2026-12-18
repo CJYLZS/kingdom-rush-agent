@@ -326,8 +326,9 @@ class KR3Catalog:
         ]
         for spec in KR3_TOWERS.values():
             fly = "Air+Ground" if spec.can_hit_flying else "GroundOnly"
+            st = f", {spec.stats}" if spec.stats else ""
             lines.append(
-                f"  - `{spec.template}` ({spec.name}, {spec.price}g, {spec.damage_type}, {fly}, r={spec.range_px}): {spec.role}"
+                f"  - `{spec.template}` ({spec.name}, {spec.price}g, {spec.damage_type}, {fly}, r={spec.range_px}{st}): {spec.role}"
             )
         lines.append("- **Upgrade Trees (Star Costs per Level 1..5)**:")
         for u in KR3_UPGRADES.values():

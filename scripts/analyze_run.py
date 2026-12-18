@@ -3,6 +3,8 @@
 Usage:
   # Inspect a single run (full summary + wave matrix + optional wave leak filter)
   python scripts/analyze_run.py runs/20261218_130755_L04_level04
+  python scripts/analyze_run.py runs/20261218_130755_L04_level04 --brief
+  python scripts/analyze_run.py runs/20261218_130755_L04_level04 --timeline
   python scripts/analyze_run.py runs/20261218_130755_L04_level04 --waves 8-13
 
   # Wave-by-wave diff between two runs of the same level
@@ -43,8 +45,19 @@ def _parse_wave_range(spec: str | None) -> tuple[int, int] | None:
     return v, v
 
 
-def show_single(data: dict[str, Any], wave_range: tuple[int, int] | None) -> None:
-    report = RunReport(
+def _load_action_log(path_str: str) -> list[dict[str, Any]]:
+    p = Path(path_str)
+    log_p = (p / "action_log.json") if p.is_dir() else (p.parent / "action_log.json")
+    if not log_p.is_file():
+        return []
+    try:
+        return json.loads(log_p.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+
+def _build_report(data: dict[str, Any]) -> RunReport:
+    return RunReport(
         level_idx=int(data.get("level_idx", 0)),
         level_mode=int(data.get("level_mode", 1)),
         level_difficulty=int(data.get("level_difficulty", 2)),
@@ -73,10 +86,104 @@ def show_single(data: dict[str, Any], wave_range: tuple[int, int] | None) -> Non
         loadout_applied=data.get("loadout_applied"),
         fire_rain_casts=data.get("fire_rain_casts", []),
         wave_snapshots=data.get("wave_snapshots", []),
+        time_slice_snapshots=data.get("time_slice_snapshots", []),
+        locked_hero=bool(data.get("locked_hero", False)),
+        max_upgrade_level=int(data.get("max_upgrade_level", 5)),
+        locked_towers=data.get("locked_towers", []),
+        encountered_enemies=data.get("encountered_enemies", {}),
+        build_timeline=data.get("build_timeline", []),
         action_summary=data.get("action_summary", {}),
         runtime_errors=data.get("runtime_errors", []),
         aborted_reason=data.get("aborted_reason"),
     )
+
+
+def show_brief(data: dict[str, Any]) -> None:
+    report = _build_report(data)
+    res = "ABORTED" if report.aborted_reason else ("VICTORY" if report.victory else "DEFEAT")
+    print(
+        f"### Brief: L{report.level_idx:02d} mode={report.level_mode} diff={report.level_difficulty} | "
+        f"{res} W{report.waves_reached}/{report.wave_total} lives={report.lives_left} dur={report.duration_game_s:.1f}s"
+    )
+    towers = [
+        f"s{sid}:{t.get('template', t.get('type', '?'))}(L{t.get('level', 1)})"
+        for sid, t in sorted(report.final_towers.items(), key=lambda kv: (0, int(kv[0])) if kv[0].isdigit() else (1, kv[0]))
+    ]
+    print(f"- Final Towers ({len(towers)}): {', '.join(towers) or 'none'}")
+    cov = report.defense_coverage or {}
+    if "fixable_blind_spots" in cov:
+        print(
+            f"- Blind Spots: fixable={cov.get('fixable_blind_spots', {})}, "
+            f"unbuildable_no_slot={cov.get('unbuildable_blind_spots', {})}"
+        )
+    elif cov.get("blind_spots"):
+        print(f"- Blind Spots: {cov.get('blind_spots')}")
+    if report.encountered_enemies:
+        e_brief = [
+            f"{k}(W{v.get('first_wave', '?')}+,{v.get('hp_max', '?')}hp,"
+            f"arm={int(round(float(v.get('armor', 0))*100))}%,mres={int(round(float(v.get('magic_armor', 0))*100))}%)"
+            for k, v in sorted(report.encountered_enemies.items(), key=lambda kv: int(kv[1].get("first_wave", 99)))
+        ]
+        print(f"- Encountered Enemies: {'; '.join(e_brief)}")
+    if report.leaks:
+        print(f"- Leaks ({len(report.leaks)} events):")
+        for lk in report.leaks[:8]:
+            th = lk["threats"][0] if lk.get("threats") else {}
+            sw = f" spawned=W{th['spawn_wave']}" if th.get("spawn_wave") is not None else ""
+            print(
+                f"  - W{lk['wave']:02d}@{lk['tick_ts']}s -{lk['lives_lost']}hp (left={lk['lives_after']}, gold={lk['gold']}g): "
+                f"{th.get('type', '?')} P{th.get('path_id', '?')}@{th.get('progress_pct', '?')}% hp={th.get('hp', '?')} "
+                f"tags={th.get('tags', [])}{sw}"
+            )
+
+
+def show_timeline(data: dict[str, Any], action_log: list[dict[str, Any]]) -> None:
+    events: list[tuple[float, str]] = []
+    bt = data.get("build_timeline") or []
+    if bt:
+        for b in bt:
+            ts = float(b.get("tick_ts", 0.0))
+            events.append((
+                ts,
+                f"W{int(b.get('wave', 0)):02d}@{ts:5.1f}s | {b.get('action')} s{b.get('slot_id')}->{b.get('target')} "
+                f"(gold_before={b.get('gold_before', '?')}g)",
+            ))
+    elif action_log:
+        for a in action_log:
+            if a.get("ok") and a.get("action") in ("build_tower", "upgrade_tower", "sell_tower", "call_next_wave"):
+                ts = float(a.get("tick_ts", 0.0))
+                args_a = a.get("args") or {}
+                detail = (
+                    f"s{args_a.get('slot_id')}->{args_a.get('tower_type') or args_a.get('target') or a.get('action')}"
+                    if "slot_id" in args_a
+                    else str(a.get("action"))
+                )
+                events.append((ts, f"W{int(a.get('wave', 0)):02d}@{ts:5.1f}s | {a.get('action')} {detail}"))
+    for c in data.get("fire_rain_casts") or []:
+        ts = float(c.get("tick_ts", 0.0))
+        pid = c.get("power_id", "fire_rain")
+        events.append((
+            ts,
+            f"W{int(c.get('wave', 0)):02d}@{ts:5.1f}s | POWER {pid} P{c.get('path_id')}@{c.get('progress_pct')}% "
+            f"-> {c.get('hp_removed', 0):.0f}hp/{c.get('kills', 0)}k",
+        ))
+    for lk in data.get("leaks") or []:
+        ts = float(lk.get("tick_ts", 0.0))
+        th = lk["threats"][0] if lk.get("threats") else {}
+        sw = f" [from W{th['spawn_wave']}]" if th.get("spawn_wave") is not None else ""
+        events.append((
+            ts,
+            f"W{int(lk.get('wave', 0)):02d}@{ts:5.1f}s | LEAK -{lk.get('lives_lost', 1)}hp "
+            f"{th.get('type', '?')} P{th.get('path_id', '?')}@{th.get('progress_pct', '?')}%{sw} (gold={lk.get('gold', '?')}g)",
+        ))
+    events.sort(key=lambda x: x[0])
+    print(f"### Action & Battle Timeline ({len(events)} events)")
+    for _, line in events:
+        print(f"  {line}")
+
+
+def show_single(data: dict[str, Any], wave_range: tuple[int, int] | None) -> None:
+    report = _build_report(data)
     print(report.to_prompt_summary())
 
     if wave_range:
@@ -92,9 +199,10 @@ def show_single(data: dict[str, Any], wave_range: tuple[int, int] | None) -> Non
                 f"barracks={lk.get('barracks', {})})"
             )
             for th in lk.get("threats", []):
+                sw = f" spawned=W{th['spawn_wave']}" if th.get("spawn_wave") is not None else ""
                 print(
                     f"      {th['type']} P{th['path_id']}@{th['progress_pct']}% "
-                    f"hp={th['hp']} blk={th['blocked']} tags={th['tags']}"
+                    f"hp={th['hp']} blk={th['blocked']} tags={th['tags']}{sw}"
                 )
 
 
@@ -136,6 +244,8 @@ def show_diff(base_path: str, cand_path: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Offline post-mortem analyzer for Kingdom Rush runs")
     parser.add_argument("run_path", nargs="?", help="Path to run directory or report.json")
+    parser.add_argument("--brief", action="store_true", help="Print a concise 1-screen brief (towers, blind spots, enemies, leaks)")
+    parser.add_argument("--timeline", action="store_true", help="Print chronological build/upgrade, power cast, and leak timeline")
     parser.add_argument("--waves", type=str, default=None, help="Filter detailed leaks by wave or range (e.g. 9-13)")
     parser.add_argument("--diff", nargs=2, metavar=("BASE", "CAND"), help="Compare two run directories/reports")
     args = parser.parse_args()
@@ -145,7 +255,14 @@ def main() -> int:
         return 0
     if not args.run_path:
         parser.error("Provide a run directory/report.json or use --diff BASE CAND")
-    show_single(_load_report(args.run_path), _parse_wave_range(args.waves))
+    data = _load_report(args.run_path)
+    if args.brief or args.timeline:
+        if args.brief:
+            show_brief(data)
+        if args.timeline:
+            show_timeline(data, _load_action_log(args.run_path))
+    else:
+        show_single(data, _parse_wave_range(args.waves))
     return 0
 
 

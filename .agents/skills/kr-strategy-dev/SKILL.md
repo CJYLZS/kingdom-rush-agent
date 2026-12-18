@@ -31,14 +31,15 @@ When assigned a level (e.g. Level `N`, `--game kr1` or `--game kr3`, default `--
    python -u scripts/run_strategy.py --game kr3 --print-catalog
    ```
    - `--dump-map` prints everything you need: `gold`, `lives`, `waves`, `powers`, `slot_stars`, `unlocked_lv`, `unlocked_heroes`, `max_upgrade_level`, `locked_towers`, `prebuilt_towers`, `coverage_rally`, `Road Flow & Slot Order`, and `map_LXX_mX_dX.png`.
+   - **No-Spoiler Policy (Fair Play)**: `--dump-map` intentionally does **NOT** spoil unseen future waves. **NEVER search the web or fetch wikis** for wave lists or enemy stats — run a fast 8x `v1` probe instead, and read the exact runtime HP/armor/magic-resistance stats of every enemy you encountered directly from `RunReport` (`Encountered Enemies (this run)`).
    - **NEVER waste turns reading `decompiled/`, `lua/`, or `kr_agent/` source code** or writing scripts to parse game archives.
 2. **Create `strategies/levelNN.py`** subclassing `BaseStrategy` and reusing `strategies/common.py` (`TacticalMicro`). Check `locked_towers` and `prebuilt_towers` before designing `wave0_ready` so Wave 1 always starts cleanly.
 3. **Simulate at 8x** (use the same `--stage-budget` flag if enabled above):
    ```bash
    python -u scripts/run_strategy.py strategies/level05.py --level 5 --mode 1 --diff 2 --speed 8 --stage-budget
    ```
-   - *Execution environment note*: `run_strategy.py` launches the local Steam game binary, talks over loopback TCP `127.0.0.1:17777`, and writes artifacts to `runs/`. In sandboxed shells (e.g. `workspace-write`), run `python -u scripts/run_strategy.py ...` directly and request escalation if prompted — do not waste turns probing workarounds.
-4. **Diagnose `RunReport` + `battle_overlay.png`**, patch `strategies/levelNN.py`, and re-run with `--compare <prev_timestamp>`.
+   - *Execution environment note*: `run_strategy.py` launches the local Steam game binary, talks over loopback TCP `127.0.0.1:17777`, and writes artifacts to `runs/`. In sandboxed shells (e.g. `workspace-write`), if writing to `runs/` fails with `PermissionError`, **request escalation immediately on the first failure** — do not waste turns checking ACLs, retrying with `python -B`, or probing workarounds.
+4. **Diagnose `RunReport` + `battle_overlay.png`** (use `python scripts/analyze_run.py runs/<run_dir> --brief --timeline` instead of writing ad-hoc inline Python scripts to parse JSON), patch `strategies/levelNN.py`, and re-run with `--compare <prev_timestamp>`.
 
 ### Loadout Modes (Strictly No Cheating)
 - **Direct level jump (`--stage-budget`, recommended)**: Memory-only compliant progression (`unlocked_level=N`, Campaign `--mode 1`: `total_stars=(N-1)*3`; Heroic/Iron `--mode 2|3`: `total_stars=N*3` since challenge modes unlock after 3★ Campaign clear; override stars per level with `--stars-per-level`).
@@ -50,6 +51,10 @@ When assigned a level (e.g. Level `N`, `--game kr1` or `--game kr3`, default `--
 - **`--mode 2` (Heroic)**: 1 life (zero leak tolerance), 6 intense waves, capped `max_upgrade_level`, and often `locked_hero=True` (KR1). Target is `HEROIC CLEARED (1 life left)`. Run dirs carry `_m2_`.
 - **`--mode 3` (Iron)**: 1 life, 1 continuous mega-wave (`wave_total=1`), restricted `locked_towers` (often banning 2 tower families), capped `max_upgrade_level`, and often `locked_hero=True`. Target is `IRON CLEARED (1 life left)`. Run dirs carry `_m3_`, and `RunReport` automatically switches from `Wave-by-Wave Battle Matrix` to a 30s **`Time-Slice Battle Matrix`** so mid-wave collapses are easy to diagnose.
 - **File naming**: Keep one strategy per level & mode, e.g. `strategies/level05.py` (Campaign), `strategies/level05_heroic.py`, `strategies/level05_iron.py`. Always check `MODE & RULES` in `--dump-map` (`locked_towers`, `locked_hero`, `max_upgrade_level`, `prebuilt_towers`) before coding.
+- **Wave overlap & Heroic 1-life rules**:
+  - Next waves spawn automatically when the countdown expires — **they do NOT wait for the previous wave to clear**, so surviving elites (e.g. Ogres/Shamans) can overlap into the next wave (`RunReport` tags cross-wave leaks with `[spawned W#]` / `(fromW#)`).
+  - Use a **strict milestone frontier** for economy: iterate an ordered build/upgrade plan and **return/wait** if you cannot afford the current milestone — do NOT skip ahead to spam cheap Lv1 towers that starve core Lv2/Lv3 upgrades.
+  - On 1-life maps, always cover the back/exit stretch early, not just the main Kill Zone. Note that `unbuildable_no_slot` tail segments (e.g. `80-100%` with no nearby slots) are map geometry, not missing towers; focus on `FIXABLE_BLIND_SPOTS`.
 
 ---
 
@@ -234,10 +239,11 @@ When a run ends in `DEFEAT`, `ABORTED`, or `< 3 stars`, diagnose **all** of the 
    - `Barracks` `wiped > 25%` -> upgrade barracks or add a second blocker / artillery splash so soldiers don't melt.
    - `Hero` (`deaths`, `dead_pct`, `combat_pct`, `end_level`) -> if `dead_pct > 15%` or `deaths >= 2`, tighten low-HP retreat threshold or pair hero with barracks/healers; if `idle_pct > 60%`, check hero positioning or anchor (`micro_hero(..., anchor=(path_id, pct))`).
    - Check **barrack rally markers** (`R:P#@#%`) and **hero final marker** (teal `H#` circle) on `battle_overlay.png` to verify soldiers and hero stand inside overlapping Artillery/Mage range rings and cover both lanes at merges.
-   - `Gold Idle Bottlenecks (>=120g for >=20s)` -> an expensive upgrade in your queue is blocking economy; insert cheaper Lv1/Lv2 milestones ahead of it.
-   - `BLIND_SPOTS` & `battle_overlay.png` -> inspect the PNG visually to spot uncovered red-glow road segments, range gaps, and empty slots, then add crossfire towers there.
-   - Use offline analyzer without relaunching the game:
+   - `Gold Idle Streaks (>=120g for >=20s)` -> check if marked `saving_for=<slot->target>` (intentional saving for a planned upgrade is fine); otherwise an unaffordable/unreachable upgrade is stalling economy.
+   - `FIXABLE_BLIND_SPOTS` & `battle_overlay.png` -> inspect the PNG visually to spot uncovered red-glow road segments that have nearby slots (ignore `unbuildable_no_slot` map tails with no slots), then add crossfire towers there.
+   - Use the offline analyzer (instead of writing ad-hoc inline Python) without relaunching the game:
      ```bash
+     python scripts/analyze_run.py runs/<run_dir> --brief --timeline
      python scripts/analyze_run.py runs/<run_dir> --waves 9-13
      python scripts/analyze_run.py --diff runs/<baseline_dir> runs/<candidate_dir>
      ```

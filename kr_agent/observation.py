@@ -336,6 +336,17 @@ class StaticMapAnalyzer:
         slot_meta = {s["slot_id"]: s for s in summary.get("slots", [])}
 
         by_path: dict[int, list[int]] = {pid: [0] * 10 for pid in sorted(self.paths.keys())}
+        buildable_by_path: dict[int, list[bool]] = {pid: [False] * 10 for pid in sorted(self.paths.keys())}
+        for meta in slot_meta.values():
+            for iv in meta.get("coverage_long", []) or meta.get("coverage_std", []):
+                pid = int(iv["path_id"])
+                if pid not in buildable_by_path:
+                    continue
+                b0 = max(0, min(9, int(float(iv["start_pct"]) // 10)))
+                b1 = max(0, min(9, int(float(iv["end_pct"]) // 10)))
+                for b in range(b0, b1 + 1):
+                    buildable_by_path[pid][b] = True
+
         for sid, t in towers_by_slot.items():
             meta = slot_meta.get(sid)
             if not meta:
@@ -351,22 +362,40 @@ class StaticMapAnalyzer:
                 for b in range(b0, b1 + 1):
                     by_path[pid][b] += 1
 
-        blind_spots: dict[int, list[str]] = {}
-        for pid, buckets in by_path.items():
-            spots: list[str] = []
+        def _extract_spans(flags: list[bool]) -> list[str]:
+            spans: list[str] = []
             start = None
-            for idx, cnt in enumerate(buckets):
-                if cnt == 0 and start is None:
+            for idx, flag in enumerate(flags):
+                if flag and start is None:
                     start = idx
-                elif cnt > 0 and start is not None:
-                    spots.append(f"{start * 10}-{idx * 10}%")
+                elif not flag and start is not None:
+                    spans.append(f"{start * 10}-{idx * 10}%")
                     start = None
             if start is not None:
-                spots.append(f"{start * 10}-100%")
-            if spots:
-                blind_spots[pid] = spots
+                spans.append(f"{start * 10}-100%")
+            return spans
 
-        return {"buckets_10pct": by_path, "blind_spots": blind_spots}
+        blind_spots: dict[int, list[str]] = {}
+        fixable_blind_spots: dict[int, list[str]] = {}
+        unbuildable_blind_spots: dict[int, list[str]] = {}
+        for pid, buckets in by_path.items():
+            all_zero = [cnt == 0 for cnt in buckets]
+            b_flags = buildable_by_path.get(pid, [False] * 10)
+            fix_flags = [cnt == 0 and b_flags[i] for i, cnt in enumerate(buckets)]
+            unb_flags = [cnt == 0 and not b_flags[i] for i, cnt in enumerate(buckets)]
+            if any(all_zero):
+                blind_spots[pid] = _extract_spans(all_zero)
+            if any(fix_flags):
+                fixable_blind_spots[pid] = _extract_spans(fix_flags)
+            if any(unb_flags):
+                unbuildable_blind_spots[pid] = _extract_spans(unb_flags)
+
+        return {
+            "buckets_10pct": by_path,
+            "blind_spots": blind_spots,
+            "fixable_blind_spots": fixable_blind_spots,
+            "unbuildable_blind_spots": unbuildable_blind_spots,
+        }
 
     def build_summary(self) -> dict[str, Any]:
         """Export the one-time per-level StaticMapSummary JSON dict."""

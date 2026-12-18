@@ -18,6 +18,7 @@ class TowerSpec:
     range_px: int
     role: str
     skills: tuple[str, ...] = ()
+    stats: str = ""  # concise numeric stats (e.g. dmg, cd, ~DPS or soldier HP/armor)
 
 
 @dataclass(frozen=True)

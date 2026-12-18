@@ -83,6 +83,8 @@ class RunReport:
     locked_hero: bool = False
     max_upgrade_level: int = 5
     locked_towers: list[str] = field(default_factory=list)
+    encountered_enemies: dict[str, dict[str, Any]] = field(default_factory=dict)
+    build_timeline: list[dict[str, Any]] = field(default_factory=list)
     action_summary: dict[str, Any] = field(default_factory=dict)
     action_log: list[dict[str, Any]] = field(default_factory=list)
     runtime_errors: list[str] = field(default_factory=list)
@@ -122,6 +124,8 @@ class RunReport:
             "locked_hero": self.locked_hero,
             "max_upgrade_level": self.max_upgrade_level,
             "locked_towers": self.locked_towers,
+            "encountered_enemies": self.encountered_enemies,
+            "build_timeline": self.build_timeline,
             "action_summary": self.action_summary,
             "runtime_errors": self.runtime_errors,
             "aborted_reason": self.aborted_reason,
@@ -240,17 +244,55 @@ class RunReport:
                 f"combat={ht.get('combat_pct', 0.0)}%, idle={ht.get('idle_pct', 0.0)}%)"
             )
         if self.gold_idle_streaks:
-            s_parts = [
-                f"W{st['start_wave']}-W{st['end_wave']}({st['duration_s']:.0f}s, peak={st['peak_gold']}g)"
-                for st in self.gold_idle_streaks[:5]
-            ]
-            lines.append(f"- **Gold Idle Bottlenecks (>=120g for >=20s)**: {', '.join(s_parts)}")
+            s_parts = []
+            for st in self.gold_idle_streaks[:5]:
+                sav = f", saving_for={st['saving_for']}" if st.get("saving_for") else ""
+                s_parts.append(
+                    f"W{st['start_wave']}-W{st['end_wave']}({st['duration_s']:.0f}s, peak={st['peak_gold']}g{sav})"
+                )
+            lines.append(f"- **Gold Idle Streaks (>=120g for >=20s)**: {', '.join(s_parts)}")
         if self.defense_coverage:
             blinds = self.defense_coverage.get("blind_spots", {})
+            fixable = self.defense_coverage.get("fixable_blind_spots")
+            unbuildable = self.defense_coverage.get("unbuildable_blind_spots")
             cov_parts = [
                 f"P{pid}:{buckets}" for pid, buckets in sorted(self.defense_coverage.get("buckets_10pct", {}).items())
             ]
-            lines.append(f"- Final Coverage (10% buckets): {' | '.join(cov_parts)}" + (f" | BLIND_SPOTS={blinds}" if blinds else ""))
+            blind_note = ""
+            if fixable is not None:
+                if fixable:
+                    blind_note += f" | FIXABLE_BLIND_SPOTS={fixable}"
+                if unbuildable:
+                    blind_note += f" | unbuildable_no_slot={unbuildable}"
+            elif blinds:
+                blind_note = f" | BLIND_SPOTS={blinds}"
+            lines.append(f"- Final Coverage (10% buckets): {' | '.join(cov_parts)}{blind_note}")
+        if self.encountered_enemies:
+            e_parts = []
+            for ename, info in sorted(
+                self.encountered_enemies.items(),
+                key=lambda kv: (int(kv[1].get("first_wave", 99)), -int(kv[1].get("hp_max", 0))),
+            ):
+                traits: list[str] = [f"{int(info.get('hp_max', 0))}hp"]
+                arm = int(round(float(info.get("armor", 0.0)) * 100))
+                mres = int(round(float(info.get("magic_armor", 0.0)) * 100))
+                if arm > 0:
+                    traits.append(f"arm={arm}%")
+                if mres > 0:
+                    traits.append(f"mres={mres}%")
+                if info.get("flying"):
+                    traits.append("FLY")
+                if info.get("boss"):
+                    traits.append("BOSS")
+                e_parts.append(f"{ename}(W{info.get('first_wave', '?')}+,x{info.get('count', 1)},{','.join(traits)})")
+            lines.append(f"- Encountered Enemies (this run): {'; '.join(e_parts)}")
+        if self.build_timeline:
+            bt_parts = [
+                f"W{b['wave']}@{b['tick_ts']:.0f}s:s{b['slot_id']}->{b['target']}"
+                for b in self.build_timeline[:24]
+            ]
+            more = f" (+{len(self.build_timeline) - 24} more)" if len(self.build_timeline) > 24 else ""
+            lines.append(f"- Build/Upgrade Timeline ({len(self.build_timeline)}): {', '.join(bt_parts)}{more}")
         if self.stall_events:
             lines.append(f"- **Stall Events ({len(self.stall_events)})**:")
             for se in self.stall_events[:5]:
@@ -275,10 +317,14 @@ class RunReport:
                 f"powers_ready_unused={lb.get('powers_ready_unused', {})}"
             )
             for lk in self.leaks[:5]:
+                top_t = lk["threats"][0] if lk["threats"] else None
+                sw_tag = ""
+                if top_t and top_t.get("spawn_wave") is not None and int(top_t["spawn_wave"]) != int(lk["wave"]):
+                    sw_tag = f" [spawned W{top_t['spawn_wave']}]"
                 lines.append(
                     f"  - Wave {lk['wave']} @ {lk['tick_ts']}s: lost {lk['lives_lost']} life "
                     f"(left={lk['lives_after']}, gold={lk['gold']}g, ready={lk.get('powers_ready', [])}, "
-                    f"barracks={lk.get('barracks', {})}) | top_threat={lk['threats'][0] if lk['threats'] else None}"
+                    f"barracks={lk.get('barracks', {})}) | top_threat={top_t}{sw_tag}"
                 )
         if self.wave_total == 1 and self.time_slice_snapshots:
             lines.append("- **Time-Slice Battle Matrix (30s buckets for single-wave mode)**:")
@@ -545,6 +591,9 @@ class StrategyRunner:
         # Gold idle streak detection (>=120g for >=20s without build/upgrade)
         gold_idle_streaks: list[dict[str, Any]] = []
         idle_streak: dict[str, Any] | None = None
+        enemy_spawn_wave: dict[int, int] = {}
+        encountered_enemies: dict[str, dict[str, Any]] = {}
+        build_timeline: list[dict[str, Any]] = []
 
         # Stall detection (active_enemies unchanged for >=25s)
         stall_events: list[dict[str, Any]] = []
@@ -574,7 +623,7 @@ class StrategyRunner:
         final_towers: dict[str, dict[str, Any]] = {}
         aborted_reason: str | None = None
 
-        def _flush_idle_streak(end_wave: int, end_ts: float) -> None:
+        def _flush_idle_streak(end_wave: int, end_ts: float, resolved_by: str | None = None) -> None:
             nonlocal idle_streak
             if idle_streak is not None:
                 dur = end_ts - float(idle_streak["start_ts"])
@@ -582,6 +631,8 @@ class StrategyRunner:
                     idle_streak["end_wave"] = end_wave
                     idle_streak["end_ts"] = round(end_ts, 1)
                     idle_streak["duration_s"] = round(dur, 1)
+                    if resolved_by:
+                        idle_streak["saving_for"] = resolved_by
                     gold_idle_streaks.append(idle_streak)
                 idle_streak = None
 
@@ -641,6 +692,7 @@ class StrategyRunner:
                 cur_enemy_hp[eid] = float(e.get("hp", 0.0))
                 if eid not in seen_enemy_ids:
                     seen_enemy_ids.add(eid)
+                    enemy_spawn_wave[eid] = wave
                     short_name = str(e.get("template_name", "unknown")).replace("enemy_", "")
                     epath = int(e.get("path_id", 1))
                     key_ep = f"P{epath}:{short_name}"
@@ -648,6 +700,22 @@ class StrategyRunner:
                     w_map[key_ep] = w_map.get(key_ep, 0) + 1
                     b_enemies = cur_slice["enemies_seen"]
                     b_enemies[key_ep] = b_enemies.get(key_ep, 0) + 1
+                    enc = encountered_enemies.get(short_name)
+                    hp_m = int(round(float(e.get("hp_max", e.get("hp", 0)) or 0)))
+                    if enc is None:
+                        encountered_enemies[short_name] = {
+                            "first_wave": wave,
+                            "count": 1,
+                            "hp_max": hp_m,
+                            "armor": round(float(e.get("armor", 0.0) or 0.0), 2),
+                            "magic_armor": round(float(e.get("magic_armor", 0.0) or 0.0), 2),
+                            "flying": bool(e.get("flying", False)),
+                            "boss": bool(e.get("is_boss", False) or "boss" in short_name),
+                        }
+                    else:
+                        enc["count"] = int(enc["count"]) + 1
+                        if hp_m > int(enc["hp_max"]):
+                            enc["hp_max"] = hp_m
 
             # Evaluate pending Fire Rain casts once 3.5s game time has elapsed
             if pending_fr:
@@ -757,6 +825,13 @@ class StrategyRunner:
             # Detect life leaks
             if last_lives is not None and lives < last_lives:
                 lost_now = last_lives - lives
+                tagged_threats: list[dict[str, Any]] = []
+                for th in last_high_threats[:5]:
+                    th_copy = dict(th)
+                    th_id = th_copy.get("id")
+                    if th_id is not None and int(th_id) in enemy_spawn_wave:
+                        th_copy["spawn_wave"] = enemy_spawn_wave[int(th_id)]
+                    tagged_threats.append(th_copy)
                 leaks.append({
                     "wave": wave,
                     "tick_ts": tick_ts,
@@ -765,14 +840,15 @@ class StrategyRunner:
                     "gold": gold,
                     "powers_ready": list(last_powers_ready),
                     "barracks": dict(last_barracks),
-                    "threats": last_high_threats[:5],
+                    "threats": tagged_threats,
                 })
-                top_th = last_high_threats[0] if last_high_threats else None
-                key_str = (
-                    f"P{top_th['path_id']}:{str(top_th['type']).replace('enemy_', '')}"
-                    if top_th
-                    else "unknown"
-                )
+                top_th = tagged_threats[0] if tagged_threats else None
+                if top_th:
+                    sw = top_th.get("spawn_wave")
+                    sw_suffix = f"(fromW{sw})" if (sw is not None and int(sw) != wave) else ""
+                    key_str = f"P{top_th['path_id']}:{str(top_th['type']).replace('enemy_', '')}{sw_suffix}"
+                else:
+                    key_str = "unknown"
                 wl = wave_leaks.setdefault(wave, {})
                 wl[key_str] = wl.get(key_str, 0) + lost_now
                 b_leaks = _slice_bucket(tick_ts)
@@ -853,13 +929,25 @@ class StrategyRunner:
                 if entry.get("ok"):
                     act_n = str(entry.get("action", ""))
                     args_e = entry.get("args", {})
-                    if act_n in ("build_tower", "upgrade_tower"):
-                        _flush_idle_streak(wave, tick_ts)
-                        label = (
-                            f"s{args_e.get('slot_id')}->{args_e.get('tower_type') or args_e.get('target') or 'up'}"
+                    if act_n in ("build_tower", "upgrade_tower", "sell_tower"):
+                        tgt = (
+                            "sell"
+                            if act_n == "sell_tower"
+                            else str(args_e.get("tower_type") or args_e.get("target") or "up")
                         )
-                        wave_actions.setdefault(wave, []).append(label)
-                        _slice_bucket(tick_ts)["build_upgrade_actions"].append(label)
+                        label = f"s{args_e.get('slot_id')}->{tgt}"
+                        if act_n in ("build_tower", "upgrade_tower"):
+                            _flush_idle_streak(wave, tick_ts, resolved_by=label)
+                            wave_actions.setdefault(wave, []).append(label)
+                            _slice_bucket(tick_ts)["build_upgrade_actions"].append(label)
+                        build_timeline.append({
+                            "wave": wave,
+                            "tick_ts": round(tick_ts, 1),
+                            "action": act_n,
+                            "slot_id": str(args_e.get("slot_id")),
+                            "target": tgt,
+                            "gold_before": gold,
+                        })
                     elif act_n in ("cast_fire_rain", "cast_offensive_power", "cast_hero_spell"):
                         cast_pid = str(
                             args_e.get("power_id")
@@ -1118,6 +1206,8 @@ class StrategyRunner:
             locked_hero=bool(static_summary.get("locked_hero", False)),
             max_upgrade_level=int(static_summary.get("max_upgrade_level", 5)),
             locked_towers=list(static_summary.get("locked_towers", [])),
+            encountered_enemies=encountered_enemies,
+            build_timeline=build_timeline,
             action_summary={
                 "total": len(api.action_log),
                 "ok": ok_count,
