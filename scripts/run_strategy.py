@@ -181,7 +181,20 @@ def main() -> int:
     parser.add_argument("--attach", action="store_true", help="Attach to an already-running game bridge")
     parser.add_argument("--keep-open", action="store_true", help="Do not quit the game process after finishing")
     parser.add_argument("--dump-map", action="store_true", help="Dump StaticMapSummary JSON for the target level(s) and exit")
-    parser.add_argument("--print-catalog", action="store_true", help="Print the KR1Catalog tower/counter reference and exit")
+    parser.add_argument("--dump-meta", action="store_true", help="Dump save-slot stars, upgrades, and unlocked heroes and exit")
+    parser.add_argument("--print-catalog", action="store_true", help="Print the KR1Catalog tower/upgrade/hero reference and exit")
+    parser.add_argument("--hero", type=str, default=None, help="In-memory hero override (e.g. hero_gerald, hero_alleria, or none)")
+    parser.add_argument(
+        "--upgrades",
+        type=str,
+        default=None,
+        help="In-memory upgrade levels (e.g. rain=3,reinforcements=2 or all=5 or all=0)",
+    )
+    parser.add_argument(
+        "--sandbox-loadout",
+        action="store_true",
+        help="Allow --upgrades to exceed current save-slot stars (memory-only, never modifies save file)",
+    )
     parser.add_argument("--out-dir", type=str, default=str(ROOT_DIR / "runs"), help="Directory to save run reports")
     parser.add_argument(
         "--compare",
@@ -196,8 +209,32 @@ def main() -> int:
         print(catalog.render_prompt_reference())
         return 0
 
-    if not args.dump_map and not args.strategy:
-        parser.error("Provide a strategy script path, or use --dump-map / --print-catalog.")
+    if not args.dump_map and not args.dump_meta and not args.strategy:
+        parser.error("Provide a strategy script path, or use --dump-map / --dump-meta / --print-catalog.")
+
+    cli_loadout: dict[str, Any] | None = None
+    if args.hero is not None or args.upgrades is not None:
+        cli_loadout = {}
+        if args.hero is not None:
+            cli_loadout["hero"] = args.hero.strip()
+        if args.upgrades is not None:
+            up_dict: dict[str, int] = {}
+            all_tracks = list(catalog.get_upgrades().keys())
+            for part in args.upgrades.split(","):
+                part = part.strip()
+                if not part:
+                    continue
+                if "=" not in part:
+                    parser.error(f"Invalid --upgrades entry '{part}', expected key=level (e.g. rain=3 or all=5)")
+                k, v = part.split("=", 1)
+                k = k.strip()
+                lv = int(v.strip())
+                if k == "all":
+                    for tr in all_tracks:
+                        up_dict[tr] = lv
+                else:
+                    up_dict[k] = lv
+            cli_loadout["upgrades"] = up_dict
 
     levels = parse_levels(args.level, args.levels)
     out_root = Path(args.out_dir)
@@ -210,7 +247,10 @@ def main() -> int:
     exit_code = 0
     try:
         with KRBridge(port=args.port) as bridge:
-            if args.dump_map:
+            if args.dump_meta:
+                meta = bridge.get_meta_state(slot_idx=args.slot)
+                print(json.dumps(meta, indent=2, ensure_ascii=False), flush=True)
+            elif args.dump_map:
                 for lvl in levels:
                     bridge.start_level(
                         level_idx=lvl,
@@ -272,6 +312,8 @@ def main() -> int:
                         slot_idx=args.slot,
                         restart_if_same_level=True,
                         battle_map_path=run_dir / "battle_overlay.png",
+                        loadout=cli_loadout,
+                        sandbox_loadout=args.sandbox_loadout,
                     )
                     batch_reports.append(report)
                     (run_dir / "report.json").write_text(

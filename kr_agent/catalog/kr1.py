@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .base import TowerSpec
+from .base import HeroSpec, TowerSpec, UpgradeTrackSpec
 
 KR1_TOWERS: dict[str, TowerSpec] = {
     # --- Archers (fast physical DPS, anti-air, long range) ---
@@ -100,6 +100,125 @@ KR1_TOWERS: dict[str, TowerSpec] = {
 }
 
 
+KR1_HEROES: dict[str, HeroSpec] = {
+    "hero_gerald": HeroSpec(
+        "hero_gerald", "Sir Gerald Lightseeker", "tank", False, False, "physical",
+        "High-armor melee tank; reflects damage (Shield of Retribution) and buffs nearby soldiers/reinforcements (Courage).",
+    ),
+    "hero_alleria": HeroSpec(
+        "hero_alleria", "Alleria Swiftwind", "ranged", True, True, "physical",
+        "Fast ranged archer; Multishot AoE arrows, summons Wildcat blocker; strong early anti-air.",
+    ),
+    "hero_malik": HeroSpec(
+        "hero_malik", "Malik Hammerfury", "tank", False, False, "physical",
+        "Heavy melee brawler; Hammer Smash & Earthquake AoE stuns; high HP, no armor.",
+    ),
+    "hero_bolin": HeroSpec(
+        "hero_bolin", "Bolin Farslayer", "ranged", True, True, "physical",
+        "Ranged shotgunner; plants explosive mines & Tar Bomb AoE slow; slow movement speed.",
+    ),
+    "hero_magnus": HeroSpec(
+        "hero_magnus", "Magnus Spellbane", "mage", True, True, "magic",
+        "Teleporting mage; Arcane Storm AoE magic rain & Mirage clones; shreds armored enemies and hits flying.",
+    ),
+    "hero_ignus": HeroSpec(
+        "hero_ignus", "Ignus", "melee_dps", False, False, "true",
+        "Ultra-fast melee bruiser; Surge of Flame dash & Flaming Frenzy AoE true damage; heals on fire abilities.",
+    ),
+    "hero_denas": HeroSpec(
+        "hero_denas", "King Denas", "support", True, True, "physical",
+        "Ranged support; Royal Decree buffs nearby towers' fire rate/range; Catapult Barrage AoE.",
+    ),
+    "hero_elora": HeroSpec(
+        "hero_elora", "Elora Wintersong", "mage", True, True, "magic",
+        "Fast ranged frost mage; Permafrost slow + Ice Storm AoE magic spikes; elite anti-air & crowd control.",
+    ),
+    "hero_ingvar": HeroSpec(
+        "hero_ingvar", "Ingvar Bearclaw", "tank", False, False, "physical",
+        "Summoner tank; Ancestor Call spawns 3 tanky Vikings & Bear Form grants huge HP/AoE cleave.",
+    ),
+    "hero_hacksaw": HeroSpec(
+        "hero_hacksaw", "Hacksaw", "tank", False, False, "physical",
+        "Armored mech tank; Flying Sawblade bounce & Timber instakill on big non-boss enemies (Ogres/Trolls).",
+    ),
+    "hero_oni": HeroSpec(
+        "hero_oni", "Oni", "melee_dps", False, False, "true",
+        "High-armor demon samurai; Death Strike (true damage/instakill) & Sword Torment AoE true damage.",
+    ),
+    "hero_thor": HeroSpec(
+        "hero_thor", "Thor", "melee_dps", True, False, "true",
+        "Thunder bruiser; Chain Lightning (hits flying) & Thunderclap AoE stun/true damage.",
+    ),
+    "hero_10yr": HeroSpec(
+        "hero_10yr", "Ten'Shi", "mage", True, True, "mixed",
+        "Teleporting hybrid; switches between ranged magic bolts and giant AoE melee form; strong global presence.",
+    ),
+}
+
+KR1_UPGRADES: dict[str, UpgradeTrackSpec] = {
+    "archers": UpgradeTrackSpec(
+        "archers", "Archers", (1, 1, 2, 2, 3),
+        (
+            "Lv1(1*): 90% sell refund",
+            "Lv2(1*): +10% range",
+            "Lv3(2*): attacks pierce 10% armor",
+            "Lv4(2*): +10% range",
+            "Lv5(3*): double-damage crit chance",
+        ),
+    ),
+    "barracks": UpgradeTrackSpec(
+        "barracks", "Barracks", (1, 1, 2, 2, 3),
+        (
+            "Lv1(1*): +10% soldier HP",
+            "Lv2(1*): +10% armor",
+            "Lv3(2*): +20% rally range & -20% respawn time",
+            "Lv4(2*): +10% soldier HP",
+            "Lv5(3*): spiked armor reflects melee damage",
+        ),
+    ),
+    "mages": UpgradeTrackSpec(
+        "mages", "Mages", (1, 1, 2, 2, 3),
+        (
+            "Lv1(1*): +10% range",
+            "Lv2(1*): magic bolts reduce enemy armor",
+            "Lv3(2*): +10% attack damage",
+            "Lv4(2*): +10% range",
+            "Lv5(3*): attacks slow enemies briefly",
+        ),
+    ),
+    "engineers": UpgradeTrackSpec(
+        "engineers", "Artillery", (1, 1, 2, 3, 3),
+        (
+            "Lv1(1*): +10% damage",
+            "Lv2(1*): +10% range",
+            "Lv3(2*): -10% build & upgrade cost",
+            "Lv4(3*): full splash damage (no falloff)",
+            "Lv5(3*): chance to stun/slow on hit",
+        ),
+    ),
+    "rain": UpgradeTrackSpec(
+        "rain", "Rain of Fire", (2, 2, 3, 3, 3),
+        (
+            "Lv1(2*): +2 meteors & larger blast",
+            "Lv2(2*): scorched earth DoT after impact",
+            "Lv3(3*): +damage & -10s cooldown",
+            "Lv4(3*): double scorched earth duration & -10s CD",
+            "Lv5(3*): global random meteors across map",
+        ),
+    ),
+    "reinforcements": UpgradeTrackSpec(
+        "reinforcements", "Reinforcements", (2, 3, 3, 3, 4),
+        (
+            "Lv1(2*): Farmers -> Well-Fed Militia (more HP/dmg)",
+            "Lv2(3*): Conscripts (more HP/armor)",
+            "Lv3(3*): Warriors (high HP/dmg)",
+            "Lv4(3*): Legionnaires (spear throw — HITS FLYING!)",
+            "Lv5(4*): Legionnaires throw faster & hit harder",
+        ),
+    ),
+}
+
+
 class KR1Catalog:
     """Static strategy reference table for Kingdom Rush 1."""
 
@@ -108,9 +227,25 @@ class KR1Catalog:
     def get_towers(self) -> dict[str, TowerSpec]:
         return KR1_TOWERS
 
+    def get_heroes(self) -> dict[str, HeroSpec]:
+        return KR1_HEROES
+
+    def get_upgrades(self) -> dict[str, UpgradeTrackSpec]:
+        return KR1_UPGRADES
+
+    def calculate_upgrade_stars(self, levels: dict[str, int]) -> int:
+        total = 0
+        for track, lv in levels.items():
+            spec = KR1_UPGRADES.get(track)
+            if not spec:
+                continue
+            clamped = max(0, min(len(spec.costs), int(lv)))
+            total += sum(spec.costs[:clamped])
+        return total
+
     def render_prompt_reference(self) -> str:
         lines = [
-            "## Kingdom Rush (KR1) Tower & Counter Reference",
+            "## Kingdom Rush (KR1) Tower, Upgrade & Hero Reference",
             "- **Damage/Resistance Rules**:",
             "  - Physical (Archers/Barracks): reduced by enemy `armor`; Archers hit FLYING.",
             "  - Magic (Mages): ignores physical `armor`, reduced by `magic_armor`; hits FLYING.",
@@ -123,6 +258,15 @@ class KR1Catalog:
             lines.append(
                 f"  - `{spec.template}` ({spec.name}, {spec.price}g, {spec.damage_type}, {fly}, r={spec.range_px}): {spec.role}"
             )
+        lines.append("- **Upgrade Trees (Star Costs per Level 1..5)**:")
+        for u in KR1_UPGRADES.values():
+            cost_str = "/".join(str(c) for c in u.costs)
+            lines.append(f"  - `{u.track}` ({u.name}, costs={cost_str}, total={sum(u.costs)}*): " + "; ".join(u.effects))
+        lines.append("- **Heroes**:")
+        for h in KR1_HEROES.values():
+            fly = "Air+Ground" if h.can_hit_flying else "GroundOnly"
+            rng = "Ranged" if h.is_ranged else "Melee"
+            lines.append(f"  - `{h.template}` ({h.name}, {h.role}, {rng}, {fly}, {h.damage_type}): {h.summary}")
         lines.extend([
             "- **Player Powers**:",
             "  - `fire_rain`: High-damage AoE meteor strike (long CD ~60-80s). Save for dense clumps or leaks.",

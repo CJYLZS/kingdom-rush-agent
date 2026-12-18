@@ -35,11 +35,17 @@ class TacticalMicro:
         self.last_enemy_cnt: int = -1
         self.last_enemy_change_ts: float = 0.0
         self.rallied_barracks: set[str] = set()
+        self.last_hero_move_ts: float = -10.0
+        self.last_hero_target: tuple[int, float] | None = None
+        self.hero_retreating: bool = False
 
     def reset(self) -> None:
         self.last_enemy_cnt = -1
         self.last_enemy_change_ts = 0.0
         self.rallied_barracks.clear()
+        self.last_hero_move_ts = -10.0
+        self.last_hero_target = None
+        self.hero_retreating = False
 
     def observe(self, snapshot: dict[str, Any]) -> None:
         """Call once per step to track enemy-count stagnation (e.g. self-healing shamans)."""
@@ -144,31 +150,102 @@ class TacticalMicro:
             if best_cluster is not None:
                 api.cast_fire_rain_on_cluster(best_cluster, lead_pct=3.0)
 
-    def micro_hero(self, snapshot: dict[str, Any], api: ActionAPI) -> None:
-        """Retreat hero when low HP, otherwise engage foremost ground threat."""
+    def micro_hero(
+        self,
+        snapshot: dict[str, Any],
+        api: ActionAPI,
+        *,
+        anchor: tuple[int, float] | None = None,
+    ) -> None:
+        """Role-aware hero micro: anti-air / unblocked interception, kiting, and low-HP retreat."""
         hero = snapshot.get("hero")
         if not hero or hero.get("dead"):
+            self.hero_retreating = False
             return
+
+        tick_ts = float(snapshot["macro"].get("tick_ts", 0.0))
+        if tick_ts - self.last_hero_move_ts < 1.2:
+            return
+
+        hp_pct = float(hero.get("hp_pct", 100.0))
+        is_ranged = bool(hero.get("is_ranged", False))
+        can_hit_flying = bool(hero.get("can_hit_flying", False))
+        retreat_enter = 45.0 if is_ranged else 28.0
+        retreat_exit = 80.0 if is_ranged else 68.0
+
+        if hp_pct <= retreat_enter:
+            self.hero_retreating = True
+        elif hp_pct >= retreat_exit:
+            self.hero_retreating = False
+
         clusters = snapshot.get("enemy_clusters", [])
         threats = snapshot.get("high_threats", [])
 
-        target_path = None
-        target_pct = None
-        for th in threats:
-            if "FLYING" not in th.get("tags", []):
-                target_path = int(th["path_id"])
-                target_pct = float(th["progress_pct"])
-                break
+        target_path: int | None = None
+        target_pct: float | None = None
+
+        # 1. Anti-air heroes prioritize foremost flying threats
+        if can_hit_flying:
+            for th in threats:
+                if "FLYING" in th.get("tags", []):
+                    target_path = int(th["path_id"])
+                    target_pct = float(th["progress_pct"])
+                    break
+
+        # 2. Unblocked ground high threats
+        if target_path is None:
+            for th in threats:
+                if "FLYING" not in th.get("tags", []) and not th.get("blocked"):
+                    target_path = int(th["path_id"])
+                    target_pct = float(th["progress_pct"])
+                    break
+
+        # 3. Any ground high threat -> foremost cluster -> optional anchor
+        if target_path is None:
+            for th in threats:
+                if "FLYING" not in th.get("tags", []):
+                    target_path = int(th["path_id"])
+                    target_pct = float(th["progress_pct"])
+                    break
         if target_path is None and clusters:
-            target_path = int(clusters[0]["path_id"])
-            target_pct = float(clusters[0]["avg_progress_pct"])
-        if target_path is None or target_pct is None:
+            for cl in clusters:
+                if can_hit_flying or "FLYING" not in cl.get("tags", []):
+                    target_path = int(cl["path_id"])
+                    target_pct = float(cl["avg_progress_pct"])
+                    break
+        if target_path is None:
+            if anchor is not None:
+                target_path, target_pct = int(anchor[0]), float(anchor[1])
+            else:
+                return
+
+        if self.hero_retreating:
+            # Pull back safely toward exit/behind front line to regenerate HP out of combat
+            dest_pct = max(8.0, min(88.0, target_pct + 18.0))
+            if dest_pct > 86.0:
+                dest_pct = max(8.0, target_pct - 20.0)
+        elif is_ranged:
+            # Stay slightly behind the front line to shoot without taking melee hits
+            dest_pct = max(10.0, min(88.0, target_pct + 8.0))
+        else:
+            # Melee tank/bruiser engages slightly ahead of target to intercept
+            dest_pct = max(10.0, min(88.0, target_pct + 1.5))
+
+        cur_path = int(hero.get("path_id", target_path))
+        cur_pct = float(hero.get("progress_pct", dest_pct))
+        last_t = self.last_hero_target
+        if (
+            not self.hero_retreating
+            and cur_path == target_path
+            and abs(cur_pct - dest_pct) < 8.5
+            and (last_t is not None and last_t[0] == target_path and abs(last_t[1] - dest_pct) < 7.0)
+        ):
             return
 
-        if float(hero["hp_pct"]) < 35.0:
-            api.move_hero(target_path, max(8.0, min(88.0, target_pct - 18.0)))
-        elif abs(float(hero["progress_pct"]) - target_pct) > 10.0:
-            api.move_hero(target_path, max(10.0, min(88.0, target_pct + 2.0)))
+        res = api.move_hero(target_path, dest_pct)
+        if res.ok:
+            self.last_hero_move_ts = tick_ts
+            self.last_hero_target = (target_path, dest_pct)
 
     def pace_waves(
         self,

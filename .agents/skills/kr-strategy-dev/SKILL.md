@@ -32,16 +32,17 @@ Instead, follow a two-layer organization under `strategies/`:
 
 ## 1. Standard Iteration Workflow
 
-### Step 1: Inspect the Level Map PNG, Save Profile & Tower Catalog
+### Step 1: Inspect the Level Map PNG, Save Profile & Tower/Hero/Upgrade Catalog
 Before writing `v1`, dump the level's tactical PNG (`runs/map_LXX_mX_dX.png`), structured reading guide, Kill Zones, starting gold, available powers, and current save-slot `upgrades` / `hero` state:
 
 ```bash
 python scripts/run_strategy.py --dump-map --level 4 --mode 1 --diff 2
+python scripts/run_strategy.py --dump-meta --slot 1
 ```
 
-**Always visually inspect the generated `map_LXX_mX_dX.png` using `read_file`** alongside the printed `Road Flow & Slot Order` guide so you understand road curvature, merges, barrack rally radius (`barrack_rally_range` / `coverage_rally`), and exact `slot_id` positions before writing code. Also note the printed `upgrades` and `hero` status (e.g., on a 0-upgrade / 0-hero save, Fire Rain and Reinforcements are significantly weaker than on a maxed save).
+**Always visually inspect the generated `map_LXX_mX_dX.png` using `read_file`** alongside the printed `Road Flow & Slot Order` guide so you understand road curvature, merges, barrack rally radius (`barrack_rally_range` / `coverage_rally`), and exact `slot_id` positions before writing code. Also note the printed `total_stars`, `upgrades`, and `hero` status (e.g., on a 0-upgrade / 0-hero save, Fire Rain and Reinforcements are significantly weaker than on an upgraded save).
 
-To review tower costs, damage types, anti-air rules, and Lv4 specializations:
+To review tower costs, upgrade star costs/effects, hero roles/anti-air capabilities, and Lv4 specializations:
 
 ```bash
 python scripts/run_strategy.py --print-catalog
@@ -77,6 +78,10 @@ Run the strategy at `6x–8x` speed (supports `1..16`), and use `--compare <prev
 ```bash
 # Single level (auto-launches game, runs at 8x, prints RunReport, exits cleanly)
 python -u scripts/run_strategy.py strategies/level04.py --level 4 --mode 1 --diff 2 --speed 8
+
+# Optional in-memory loadout (hero & upgrades; never modifies save files on disk)
+# Compliant mode validates upgrade star cost <= save slot total_stars; add --sandbox-loadout for controlled experiments
+python -u scripts/run_strategy.py strategies/level04.py --level 4 --speed 8 --hero hero_gerald --upgrades rain=3,reinforcements=2 --sandbox-loadout
 
 # Compare against a previous run batch in runs/
 python -u scripts/run_strategy.py strategies/level04.py --level 4 --speed 8 --compare 20261218_130113
@@ -127,7 +132,8 @@ Read the printed Markdown `RunReport` (including `Save Profile`, `Fire Rain Log`
   - `{ cluster_id, path_id, progress_range, avg_progress_pct, count, blocked_count, total_hp, types, tags }`
 - `high_threats`: explicitly highlights every `BOSS`, `FLYING`, or enemy with `progress_pct >= 70%`:
   - `{ id, type, path_id, progress_pct, hp, tags, blocked }`
-- `hero`: `None` or `{ template, level, dead, hp, hp_max, hp_pct, path_id, progress_pct, rally }`
+- `hero`: `None` or `{ template, level, xp, dead, respawn_remaining_s, in_combat, hp, hp_max, hp_pct, path_id, progress_pct, role, can_hit_flying, is_ranged, active_skill, rally }`
+- `BaseStrategy.get_loadout(meta_state)` (optional): return `{"hero": "hero_gerald"|"none", "upgrades": {"rain": 3, ...}}` to configure pre-level loadout in memory (validated against `meta_state["total_stars"]` unless `--sandbox-loadout` is set).
 - `next_wave`: `None` or `{ group_idx, entrances: [{ path_id, enemies: [{ creep, count, hp_max, tags }] }] }`
 
 ### C. `ActionAPI` (`api` parameter in `step()`)
@@ -178,9 +184,10 @@ When a run ends in `DEFEAT`, `ABORTED`, or `< 3 stars`, diagnose **all** of the 
    - `MAGIC_RES_*` / `HIGH_MAGIC_RES` -> add/upgrade **Archers** or **Artillery**.
    - `FLYING` -> build **Archers / Mages / Tesla x104** (standard Artillery & Barracks cannot hit flying!).
    - Large unblocked swarm broke through -> add **Barracks + Artillery** at a shared Kill Zone covering that `path_id` and intercept unblocked units with `spawn_reinforcements`.
-7. **Inspect Deep Telemetry (`Barracks`, `Gold Idle Bottlenecks`, `Final Coverage`, `Stall Events`) & `battle_overlay.png`**:
+7. **Inspect Deep Telemetry (`Barracks`, `Hero`, `Gold Idle Bottlenecks`, `Final Coverage`, `Stall Events`) & `battle_overlay.png`**:
    - `Barracks` `wiped > 25%` -> upgrade barracks or add a second blocker / artillery splash so soldiers don't melt.
-   - Check **barrack rally markers** (yellow diamond + dashed cyan line, `R:P#@#%`) on `battle_overlay.png` to verify soldiers actually stand inside overlapping Artillery/Mage range rings and cover both lanes at merges.
+   - `Hero` (`deaths`, `dead_pct`, `combat_pct`, `end_level`) -> if `dead_pct > 15%` or `deaths >= 2`, tighten low-HP retreat threshold or pair hero with barracks/healers; if `idle_pct > 60%`, check hero positioning or anchor (`micro_hero(..., anchor=(path_id, pct))`).
+   - Check **barrack rally markers** (`R:P#@#%`) and **hero final marker** (teal `H#` circle) on `battle_overlay.png` to verify soldiers and hero stand inside overlapping Artillery/Mage range rings and cover both lanes at merges.
    - `Gold Idle Bottlenecks (>=120g for >=20s)` -> an expensive upgrade in your queue is blocking economy; insert cheaper Lv1/Lv2 milestones ahead of it.
    - `BLIND_SPOTS` & `battle_overlay.png` -> inspect the PNG visually to spot uncovered red-glow road segments, range gaps, and empty slots, then add crossfire towers there.
    - Use offline analyzer without relaunching the game:

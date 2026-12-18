@@ -210,6 +210,7 @@ def _render_tactical_png(
     defense_coverage: dict[str, Any] | None = None,
     leak_breakdown: dict[str, Any] | None = None,
     barrack_telemetry: dict[str, Any] | None = None,
+    hero_telemetry: dict[str, Any] | None = None,
     title_extra: str = "",
     width: int = 960,
     height: int = 580,
@@ -563,6 +564,47 @@ def _render_tactical_png(
                 radius=3,
             )
 
+    # 5c. Hero final position marker (teal badge)
+    if hero_telemetry and hero_telemetry.get("final_pos"):
+        hpos = hero_telemetry["final_pos"]
+        hpid = int(hpos.get("path_id", 1))
+        hpct = float(hpos.get("progress_pct", 50.0))
+        try:
+            hwx, hwy = analyzer.progress_to_world(hpid, hpct)
+            hx, hy = to_px(hwx, hwy)
+            hr = 13
+            draw.ellipse(
+                [hx - hr, hy - hr, hx + hr, hy + hr],
+                fill=(20, 184, 166, 245),
+                outline=(255, 255, 255, 255),
+                width=2,
+            )
+            hlv = int(hero_telemetry.get("end_level", 1))
+            htxt = f"H{hlv}"
+            bbox = draw.textbbox((0, 0), htxt, font=font_small)
+            draw.text(
+                (hx - (bbox[2] - bbox[0]) / 2, hy - (bbox[3] - bbox[1]) / 2 - 1),
+                htxt,
+                font=font_small,
+                fill=(255, 255, 255, 255),
+            )
+            hname = str(hero_telemetry.get("template", "hero")).replace("hero_", "")
+            _draw_centered_pill(
+                draw,
+                hx,
+                hy + hr + 9,
+                f"{hname}:P{hpid}@{hpct:.0f}%",
+                font_small,
+                fill=(15, 23, 42, 235),
+                outline=(45, 212, 191, 255),
+                text_color=(94, 234, 212, 255),
+                pad_x=3,
+                pad_y=1,
+                radius=3,
+            )
+        except Exception:
+            pass
+
     # 6. Top title bar
     draw.rectangle([0, 0, width, top_bar], fill=PANEL_COLOR)
     mode_tag = "POST-MORTEM BATTLE OVERLAY" if towers_by_slot is not None else "STATIC MAP TOPOLOGY"
@@ -598,7 +640,7 @@ def _render_tactical_png(
             draw.text((lx2 + 18, ly2), name, font=font_legend, fill=(226, 232, 240, 255))
             lx2 += 108
         draw.rectangle([lx2, ly2 + 3, lx2 + 14, ly2 + 13], fill=(239, 68, 68, 200))
-        draw.text((lx2 + 18, ly2), "Red Glow=Blind Spot   Yellow Diamond=Rally   Circles=Range   Gray=Empty", font=font_legend, fill=(148, 163, 184, 255))
+        draw.text((lx2 + 18, ly2), "Red=Blind   Diamond=Rally   Teal(H#)=Hero   Circles=Range", font=font_legend, fill=(148, 163, 184, 255))
     else:
         draw.ellipse([lx2, ly2 + 1, lx2 + 14, ly2 + 15], fill=(71, 85, 105, 255), outline=(250, 204, 21, 255), width=2)
         draw.text((lx2 + 18, ly2), "Gold Ring (sXX*)=Top Kill Zone", font=font_legend, fill=(250, 204, 21, 255))
@@ -623,9 +665,10 @@ def render_battle_overlay_png(
     defense_coverage: dict[str, Any] | None = None,
     leak_breakdown: dict[str, Any] | None = None,
     barrack_telemetry: dict[str, Any] | None = None,
+    hero_telemetry: dict[str, Any] | None = None,
     title_extra: str = "",
 ) -> Path:
-    """Render post-mortem battle overlay PNG (towers, ranges, blind spots, leak badges)."""
+    """Render post-mortem battle overlay PNG (towers, ranges, blind spots, leak badges, hero)."""
     return _render_tactical_png(
         analyzer,
         out_path,
@@ -633,6 +676,7 @@ def render_battle_overlay_png(
         defense_coverage=defense_coverage,
         leak_breakdown=leak_breakdown,
         barrack_telemetry=barrack_telemetry,
+        hero_telemetry=hero_telemetry,
         title_extra=title_extra,
     )
 

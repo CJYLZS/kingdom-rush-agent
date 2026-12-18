@@ -69,6 +69,8 @@ def show_single(data: dict[str, Any], wave_range: tuple[int, int] | None) -> Non
         final_towers=data.get("final_towers", {}),
         upgrades=data.get("upgrades", {}),
         has_hero=bool(data.get("has_hero", False)),
+        hero_telemetry=data.get("hero_telemetry", {}),
+        loadout_applied=data.get("loadout_applied"),
         fire_rain_casts=data.get("fire_rain_casts", []),
         wave_snapshots=data.get("wave_snapshots", []),
         action_summary=data.get("action_summary", {}),

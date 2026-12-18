@@ -175,6 +175,29 @@ class KRBridge:
     def restart_level(self) -> dict[str, Any]:
         return self.call("restart_level")
 
+    # ---- Meta-Progression & Loadout API (Memory-Only Override) ----
+
+    def get_meta_state(self, slot_idx: int = 1) -> dict[str, Any]:
+        return self.call("get_meta_state", {"slot_idx": int(slot_idx)})
+
+    def set_loadout(
+        self,
+        upgrades: dict[str, int] | None = None,
+        hero: str | None = None,
+        sandbox: bool = False,
+        clear: bool = False,
+        slot_idx: int = 1,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"slot_idx": int(slot_idx), "sandbox": bool(sandbox)}
+        if clear:
+            payload["clear"] = True
+        else:
+            if upgrades is not None:
+                payload["upgrades"] = {str(k): int(v) for k, v in upgrades.items()}
+            if hero is not None:
+                payload["hero"] = str(hero)
+        return self.call("set_loadout", payload)
+
     # ---- Phase 2 Raw Observation API (Adapter Contract) ----
 
     def get_raw_static_map(self) -> dict[str, Any]:

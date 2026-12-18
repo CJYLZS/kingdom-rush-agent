@@ -656,15 +656,26 @@ class ObservationBuilder:
             )
             hp = float(hero_raw.get("hp", 0.0))
             hp_max = max(1.0, float(hero_raw.get("hp_max", 1.0)))
+            tmpl_name = str(hero_raw.get("template_name") or "")
+            hero_spec = None
+            if self.catalog and hasattr(self.catalog, "get_heroes"):
+                hero_spec = self.catalog.get_heroes().get(tmpl_name)
             hero_summary = {
-                "template": hero_raw.get("template_name"),
+                "template": tmpl_name,
                 "level": int(hero_raw.get("level", 1)),
+                "xp": int(hero_raw.get("xp", 0)),
                 "dead": bool(hero_raw.get("dead", False)),
+                "respawn_remaining_s": _round1(hero_raw.get("respawn_remaining_s", 0.0)),
+                "in_combat": bool(hero_raw.get("in_combat", False)),
                 "hp": int(round(hp)),
                 "hp_max": int(round(hp_max)),
                 "hp_pct": _round1((hp / hp_max) * 100.0),
                 "path_id": hpid,
                 "progress_pct": hpct,
+                "role": hero_spec.role if hero_spec else "tank",
+                "can_hit_flying": hero_spec.can_hit_flying if hero_spec else False,
+                "is_ranged": hero_spec.is_ranged if hero_spec else False,
+                "active_skill": hero_raw.get("active_skill"),
             }
             if hero_raw.get("rally_pos"):
                 rx, ry = float(hero_raw["rally_pos"][0]), float(hero_raw["rally_pos"][1])

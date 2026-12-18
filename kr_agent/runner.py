@@ -29,6 +29,10 @@ class Strategy(Protocol):
 class BaseStrategy:
     """Optional convenience base class for Strategy implementations."""
 
+    def get_loadout(self, meta_state: dict[str, Any]) -> dict[str, Any] | None:
+        """Optional pre-level loadout request: {'hero': 'hero_gerald'|'none', 'upgrades': {...}}."""
+        return None
+
     def on_start(self, static_map: dict[str, Any]) -> None:
         pass
 
@@ -62,6 +66,8 @@ class RunReport:
     final_towers: dict[str, dict[str, Any]] = field(default_factory=dict)
     upgrades: dict[str, int] = field(default_factory=dict)
     has_hero: bool = False
+    hero_telemetry: dict[str, Any] = field(default_factory=dict)
+    loadout_applied: dict[str, Any] | None = None
     fire_rain_casts: list[dict[str, Any]] = field(default_factory=list)
     wave_snapshots: list[dict[str, Any]] = field(default_factory=list)
     action_summary: dict[str, Any] = field(default_factory=dict)
@@ -95,6 +101,8 @@ class RunReport:
             "final_towers": self.final_towers,
             "upgrades": self.upgrades,
             "has_hero": self.has_hero,
+            "hero_telemetry": self.hero_telemetry,
+            "loadout_applied": self.loadout_applied,
             "fire_rain_casts": self.fire_rain_casts,
             "wave_snapshots": self.wave_snapshots,
             "action_summary": self.action_summary,
@@ -116,11 +124,20 @@ class RunReport:
             if self.upgrades
             else "upgrades=N/A"
         )
+        hero_label = (
+            self.hero_telemetry.get("template", "True")
+            if self.has_hero and self.hero_telemetry
+            else str(self.has_hero)
+        )
+        override_tag = ""
+        if self.loadout_applied:
+            mode_tag = "sandbox" if self.loadout_applied.get("sandbox") else "compliant"
+            override_tag = f" [loadout={mode_tag}]"
         lines = [
             f"### Run Result: {status}",
             f"- Level {self.level_idx} (mode={self.level_mode}, diff={self.level_difficulty}) | "
             f"Game time: {self.duration_game_s:.1f}s (wall {self.duration_wall_s:.1f}s @ {self.time_scale}x)",
-            f"- Save Profile: {up_str} | hero={self.has_hero}",
+            f"- Save Profile: {up_str} | hero={hero_label}{override_tag}",
             f"- Economy: max_idle_gold={self.max_idle_gold}g, avg_gold={self.avg_gold:.0f}g",
             f"- Actions: total={self.action_summary.get('total', 0)}, "
             f"ok={self.action_summary.get('ok', 0)}, "
@@ -157,6 +174,14 @@ class RunReport:
                 for sid, st in sorted(self.barrack_telemetry.items())
             ]
             lines.append(f"- Barracks: {', '.join(b_parts)}")
+        if self.hero_telemetry:
+            ht = self.hero_telemetry
+            lines.append(
+                f"- Hero: {ht.get('template', '?')} "
+                f"(role={ht.get('role', '?')}, end_lv={ht.get('end_level', 1)}, "
+                f"deaths={ht.get('deaths', 0)}, dead={ht.get('dead_pct', 0.0)}%, "
+                f"combat={ht.get('combat_pct', 0.0)}%, idle={ht.get('idle_pct', 0.0)}%)"
+            )
         if self.gold_idle_streaks:
             s_parts = [
                 f"W{st['start_wave']}-W{st['end_wave']}({st['duration_s']:.0f}s, peak={st['peak_gold']}g)"
@@ -256,7 +281,54 @@ class StrategyRunner:
         slot_idx: int = 1,
         restart_if_same_level: bool = False,
         battle_map_path: str | Path | None = None,
+        loadout: dict[str, Any] | None = None,
+        sandbox_loadout: bool = False,
     ) -> RunReport:
+        # Resolve optional pre-level loadout (CLI override > strategy.get_loadout > saved slot)
+        loadout_applied: dict[str, Any] | None = None
+        effective_loadout: dict[str, Any] | None = None
+        try:
+            meta_state = self.bridge.get_meta_state(slot_idx=slot_idx)
+        except Exception:
+            meta_state = {}
+        strat_loadout = None
+        if hasattr(strategy, "get_loadout"):
+            try:
+                strat_loadout = strategy.get_loadout(meta_state)
+            except Exception:
+                strat_loadout = None
+        if strat_loadout or loadout:
+            effective_loadout = {}
+            if isinstance(strat_loadout, dict):
+                effective_loadout.update(strat_loadout)
+            if isinstance(loadout, dict):
+                effective_loadout.update({k: v for k, v in loadout.items() if v is not None})
+        if effective_loadout:
+            res = self.bridge.set_loadout(
+                upgrades=effective_loadout.get("upgrades"),
+                hero=effective_loadout.get("hero"),
+                sandbox=bool(sandbox_loadout or effective_loadout.get("sandbox", False)),
+                slot_idx=slot_idx,
+            )
+            if not res.get("ok"):
+                raise ValueError(
+                    f"set_loadout failed [{res.get('code', 'ERROR')}]: {res.get('message', '')}"
+                )
+            loadout_applied = {
+                "upgrades": res.get("upgrades"),
+                "hero": res.get("hero"),
+                "sandbox": bool(res.get("sandbox", False)),
+                "stars_cost": res.get("stars_cost"),
+                "available_stars": res.get("available_stars"),
+            }
+            # Changing loadout requires a fresh start_level so sys.level:init re-patches templates
+            restart_if_same_level = False
+        else:
+            try:
+                self.bridge.set_loadout(clear=True, slot_idx=slot_idx)
+            except Exception:
+                pass
+
         scene = self.bridge.get_scene_state()
         if (
             restart_if_same_level
@@ -332,6 +404,17 @@ class StrategyRunner:
         fire_rain_casts: list[dict[str, Any]] = []
         has_hero = False
 
+        # Hero telemetry
+        hero_template = ""
+        hero_role = ""
+        hero_end_level = 1
+        hero_deaths = 0
+        hero_prev_dead = False
+        hero_active_samples = 0
+        hero_dead_samples = 0
+        hero_combat_samples = 0
+        hero_final_pos: dict[str, Any] | None = None
+
         final_outcome: dict[str, Any] | None = None
         final_macro: dict[str, Any] = {}
         final_towers: dict[str, dict[str, Any]] = {}
@@ -355,8 +438,6 @@ class StrategyRunner:
             raw_state = self.bridge.get_raw_state()
             api.bind_raw_state(raw_state)
             snapshot = obs_builder.build_snapshot(raw_state)
-            if snapshot.get("hero") is not None:
-                has_hero = True
             macro = snapshot["macro"]
             final_macro = macro
             final_towers = {t["slot_id"]: t for t in snapshot.get("towers", [])}
@@ -366,6 +447,28 @@ class StrategyRunner:
             wave = int(macro["wave"])
             tick_ts = float(macro["tick_ts"])
             active_enemies = int(macro.get("active_enemies", 0))
+
+            h_snap = snapshot.get("hero")
+            if h_snap is not None:
+                has_hero = True
+                hero_template = str(h_snap.get("template") or hero_template)
+                hero_role = str(h_snap.get("role") or hero_role)
+                hero_end_level = max(hero_end_level, int(h_snap.get("level", 1)))
+                cur_dead = bool(h_snap.get("dead", False))
+                if cur_dead and not hero_prev_dead:
+                    hero_deaths += 1
+                hero_prev_dead = cur_dead
+                if active_enemies > 0:
+                    hero_active_samples += 1
+                    if cur_dead:
+                        hero_dead_samples += 1
+                    elif bool(h_snap.get("in_combat", False)):
+                        hero_combat_samples += 1
+                hero_final_pos = {
+                    "path_id": int(h_snap.get("path_id", 1)),
+                    "progress_pct": float(h_snap.get("progress_pct", 50.0)),
+                    "rally": h_snap.get("rally"),
+                }
             gold_samples.append(gold)
             if gold > max_idle_gold:
                 max_idle_gold = gold
@@ -692,6 +795,22 @@ class StrategyRunner:
                     "wiped_out_pct": round(100.0 * wiped_cnt / samples, 1),
                 }
 
+        hero_telemetry: dict[str, Any] = {}
+        if has_hero:
+            dead_pct = round(100.0 * hero_dead_samples / hero_active_samples, 1) if hero_active_samples > 0 else 0.0
+            combat_pct = round(100.0 * hero_combat_samples / hero_active_samples, 1) if hero_active_samples > 0 else 0.0
+            idle_pct = round(max(0.0, 100.0 - dead_pct - combat_pct), 1)
+            hero_telemetry = {
+                "template": hero_template,
+                "role": hero_role,
+                "end_level": hero_end_level,
+                "deaths": hero_deaths,
+                "dead_pct": dead_pct,
+                "combat_pct": combat_pct,
+                "idle_pct": idle_pct,
+                "final_pos": hero_final_pos,
+            }
+
         defense_coverage = analyzer.compute_defense_coverage(final_towers)
 
         victory = bool(final_outcome and final_outcome.get("victory"))
@@ -715,6 +834,7 @@ class StrategyRunner:
                 defense_coverage=defense_coverage,
                 leak_breakdown=leak_breakdown,
                 barrack_telemetry=barrack_telemetry,
+                hero_telemetry=hero_telemetry or None,
                 title_extra=status_tag,
             )
             saved_map_path = str(saved)
@@ -744,6 +864,8 @@ class StrategyRunner:
             final_towers=final_towers,
             upgrades=dict(analyzer.upgrades),
             has_hero=has_hero,
+            hero_telemetry=hero_telemetry,
+            loadout_applied=loadout_applied,
             fire_rain_casts=fire_rain_casts,
             wave_snapshots=wave_snapshots,
             action_summary={

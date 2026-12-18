@@ -21,6 +21,92 @@ if not ok_up then
 	UP = nil
 end
 
+local ok_storage, storage = pcall(require, "storage")
+if not ok_storage then
+	storage = nil
+end
+
+local ok_sys, systems_mod = pcall(require, "systems")
+if not ok_sys then
+	systems_mod = nil
+end
+
+local UPGRADE_COSTS = {
+	archers = { 1, 1, 2, 2, 3 },
+	barracks = { 1, 1, 2, 2, 3 },
+	mages = { 1, 1, 2, 2, 3 },
+	engineers = { 1, 1, 2, 3, 3 },
+	rain = { 2, 2, 3, 3, 3 },
+	reinforcements = { 2, 3, 3, 3, 4 },
+}
+
+local function calc_upgrade_stars(levels)
+	if not levels then
+		return 0
+	end
+	local total = 0
+	for k, lv in pairs(levels) do
+		local costs = UPGRADE_COSTS[tostring(k)]
+		local n = math.floor(tonumber(lv) or 0)
+		if costs and n > 0 then
+			for i = 1, math.min(n, #costs) do
+				total = total + costs[i]
+			end
+		end
+	end
+	return total
+end
+
+local loadout_override = nil
+local sys_level_hooked = false
+
+local function install_loadout_hook()
+	if not systems_mod then
+		local ok_s, sm = pcall(require, "systems")
+		if ok_s then systems_mod = sm end
+	end
+	if not storage then
+		local ok_st, st_mod = pcall(require, "storage")
+		if ok_st then storage = st_mod end
+	end
+	if sys_level_hooked or not systems_mod or not systems_mod.level or not systems_mod.level.init or not storage then
+		return
+	end
+	sys_level_hooked = true
+	local orig_level_init = systems_mod.level.init
+	systems_mod.level.init = function(self, store, ...)
+		if not loadout_override then
+			return orig_level_init(self, store, ...)
+		end
+		local orig_load_slot = storage.load_slot
+		storage.load_slot = function(st_self, idx, force)
+			local s = orig_load_slot(st_self, idx, force)
+			if not s or not loadout_override then
+				return s
+			end
+			-- Deepclone so neither storage cache nor slot_*.lua on disk is ever mutated
+			local cloned = table.deepclone(s)
+			if loadout_override.upgrades and cloned.upgrades then
+				for k, v in pairs(loadout_override.upgrades) do
+					if cloned.upgrades[k] ~= nil then
+						cloned.upgrades[k] = v
+					end
+				end
+			end
+			if loadout_override.has_hero_override and cloned.heroes then
+				cloned.heroes.selected = loadout_override.hero
+			end
+			return cloned
+		end
+		local ok, res = pcall(orig_level_init, self, store, ...)
+		storage.load_slot = orig_load_slot
+		if not ok then
+			error(res)
+		end
+		return res
+	end
+end
+
 local function in_active_game()
 	return director
 		and director.active_item
@@ -189,6 +275,7 @@ local function extract_wave_group(group)
 end
 
 local function register(bridge)
+	install_loadout_hook()
 	bridge.auto_dismiss_popups = true
 	local last_noti_dismiss_time = 0
 
@@ -212,6 +299,142 @@ local function register(bridge)
 	bridge.handlers.set_auto_dismiss_popups = function(args)
 		bridge.auto_dismiss_popups = not (args and args.enabled == false)
 		return { auto_dismiss_popups = bridge.auto_dismiss_popups }
+	end
+
+	bridge.handlers.get_meta_state = function(args)
+		if not storage then
+			error("storage module unavailable")
+		end
+		local slot_idx = tonumber(args and args.slot_idx) or storage.active_slot_idx or 1
+		local slot = storage:load_slot(slot_idx)
+		if not slot then
+			error("save slot not found: " .. tostring(slot_idx))
+		end
+		local total_stars = 0
+		if storage.get_slot_progress then
+			local ok_p, st_val = pcall(function() return storage:get_slot_progress(slot) end)
+			if ok_p and type(st_val) == "number" then
+				total_stars = st_val
+			end
+		end
+		local upgrades_out = {}
+		if slot.upgrades then
+			for k, v in pairs(slot.upgrades) do
+				upgrades_out[tostring(k)] = tonumber(v) or 0
+			end
+		end
+		local heroes_out = {}
+		if slot.heroes and slot.heroes.status then
+			for k, _ in pairs(slot.heroes.status) do
+				table.insert(heroes_out, tostring(k))
+			end
+			table.sort(heroes_out)
+		end
+		return {
+			game_version = "kr1",
+			slot_idx = slot_idx,
+			total_stars = total_stars,
+			spent_stars = calc_upgrade_stars(upgrades_out),
+			upgrades = upgrades_out,
+			selected_hero = slot.heroes and slot.heroes.selected or nil,
+			available_heroes = heroes_out,
+			active_override = loadout_override and {
+				upgrades = loadout_override.upgrades,
+				hero = loadout_override.has_hero_override and (loadout_override.hero or "none") or nil,
+				sandbox = loadout_override.sandbox == true,
+			} or nil,
+		}
+	end
+
+	bridge.handlers.set_loadout = function(args)
+		if args and args.clear then
+			loadout_override = nil
+			return { ok = true, code = "OK", message = "loadout override cleared" }
+		end
+		if not storage then
+			return { ok = false, code = "UNAVAILABLE", message = "storage module unavailable" }
+		end
+		local slot_idx = tonumber(args and args.slot_idx) or storage.active_slot_idx or 1
+		local slot = storage:load_slot(slot_idx)
+		if not slot then
+			return { ok = false, code = "NOT_FOUND", message = "save slot not found: " .. tostring(slot_idx) }
+		end
+		local sandbox = (args and args.sandbox == true)
+		local total_stars = 0
+		if storage.get_slot_progress then
+			local ok_p, st_val = pcall(function() return storage:get_slot_progress(slot) end)
+			if ok_p and type(st_val) == "number" then
+				total_stars = st_val
+			end
+		end
+
+		local req_upgrades = args and args.upgrades
+		local parsed_upgrades = nil
+		if req_upgrades ~= nil then
+			if type(req_upgrades) ~= "table" then
+				return { ok = false, code = "INVALID_ARGS", message = "upgrades must be a dict" }
+			end
+			parsed_upgrades = {}
+			-- Start from current saved upgrades for any unspecified tracks unless full dict provided
+			for k, v in pairs(slot.upgrades or {}) do
+				parsed_upgrades[tostring(k)] = tonumber(v) or 0
+			end
+			for k, v in pairs(req_upgrades) do
+				local key = tostring(k)
+				if not UPGRADE_COSTS[key] then
+					return { ok = false, code = "INVALID_ARGS", message = "unknown upgrade track: " .. key }
+				end
+				local lv = math.floor(tonumber(v) or -1)
+				if lv < 0 or lv > #UPGRADE_COSTS[key] then
+					return { ok = false, code = "INVALID_ARGS", message = "upgrade level out of range (0..5) for " .. key }
+				end
+				parsed_upgrades[key] = lv
+			end
+			local cost = calc_upgrade_stars(parsed_upgrades)
+			if (not sandbox) and cost > total_stars then
+				return {
+					ok = false,
+					code = "INSUFFICIENT_STARS",
+					message = string.format("requested upgrades cost %d stars, but slot %d only has %d stars (pass sandbox=true to override)", cost, slot_idx, total_stars),
+					required_stars = cost,
+					available_stars = total_stars,
+				}
+			end
+		end
+
+		local has_hero_override = false
+		local parsed_hero = nil
+		if args and args.hero ~= nil then
+			has_hero_override = true
+			local h_req = tostring(args.hero)
+			if h_req == "" or h_req == "none" or h_req == "null" then
+				parsed_hero = nil
+			else
+				local valid_hero = slot.heroes and slot.heroes.status and slot.heroes.status[h_req] ~= nil
+				if not valid_hero then
+					return { ok = false, code = "INVALID_TARGET", message = "unknown hero template: " .. h_req }
+				end
+				parsed_hero = h_req
+			end
+		end
+
+		install_loadout_hook()
+		loadout_override = {
+			upgrades = parsed_upgrades,
+			has_hero_override = has_hero_override,
+			hero = parsed_hero,
+			sandbox = sandbox,
+		}
+		return {
+			ok = true,
+			code = "OK",
+			message = "in-memory loadout override armed (save file untouched)",
+			upgrades = parsed_upgrades,
+			hero = has_hero_override and (parsed_hero or "none") or nil,
+			sandbox = sandbox,
+			stars_cost = parsed_upgrades and calc_upgrade_stars(parsed_upgrades) or nil,
+			available_stars = total_stars,
+		}
 	end
 
 	bridge.handlers.get_raw_static_map = function()
@@ -442,15 +665,25 @@ local function register(bridge)
 			local h = st.main_hero
 			local hp = h.health and h.health.hp or 0
 			local hp_max = h.health and h.health.hp_max or 1
+			local is_dead = h.health and h.health.dead == true or false
+			local respawn_rem = 0.0
+			if is_dead and h.health and h.health.dead_lifetime then
+				local elapsed = (st.tick_ts or 0) - (h.health.death_ts or st.tick_ts or 0)
+				respawn_rem = math.max(0.0, math.floor((h.health.dead_lifetime - elapsed) * 10 + 0.5) / 10)
+			end
+			local in_combat = (h.soldier and h.soldier.target_id ~= nil) or false
 			hero_out = {
 				id = h.id,
 				template_name = h.template_name,
 				level = h.hero.level or 1,
+				xp = h.hero.xp or 0,
 				x = h.pos.x,
 				y = h.pos.y,
 				hp = hp,
 				hp_max = hp_max,
-				dead = h.health and h.health.dead == true or false,
+				dead = is_dead,
+				respawn_remaining_s = respawn_rem,
+				in_combat = in_combat,
 				rally_pos = h.nav_rally and h.nav_rally.pos and { h.nav_rally.pos.x, h.nav_rally.pos.y } or nil,
 			}
 		end
