@@ -29,6 +29,7 @@ class HeroSpec:
     is_ranged: bool
     damage_type: str  # physical | magic | mixed | true
     summary: str
+    unlock_level: int = 1
 
 
 @dataclass(frozen=True)

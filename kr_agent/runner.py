@@ -304,10 +304,11 @@ class StrategyRunner:
             if isinstance(loadout, dict):
                 effective_loadout.update({k: v for k, v in loadout.items() if v is not None})
         if effective_loadout:
+            # Never allow strategy code to self-enable sandbox mode; only explicit CLI/caller sandbox_loadout is trusted.
             res = self.bridge.set_loadout(
                 upgrades=effective_loadout.get("upgrades"),
                 hero=effective_loadout.get("hero"),
-                sandbox=bool(sandbox_loadout or effective_loadout.get("sandbox", False)),
+                sandbox=bool(sandbox_loadout),
                 slot_idx=slot_idx,
             )
             if not res.get("ok"):

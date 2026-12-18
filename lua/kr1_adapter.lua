@@ -31,6 +31,47 @@ if not ok_sys then
 	systems_mod = nil
 end
 
+local ok_map_data, map_data_mod = pcall(require, "data.map_data")
+if not ok_map_data then
+	map_data_mod = nil
+end
+
+local HERO_UNLOCK_FALLBACK = {
+	hero_gerald = 4,
+	hero_alleria = 6,
+	hero_malik = 8,
+	hero_bolin = 8,
+	hero_magnus = 9,
+	hero_ignus = 11,
+	hero_denas = 12,
+	hero_elora = 12,
+	hero_ingvar = 12,
+	hero_hacksaw = 12,
+	hero_oni = 12,
+	hero_thor = 12,
+	hero_10yr = 12,
+}
+
+local function get_hero_unlock_levels()
+	local res = {}
+	if not map_data_mod then
+		local ok_m, md = pcall(require, "data.map_data")
+		if ok_m then map_data_mod = md end
+	end
+	if map_data_mod and map_data_mod.hero_data then
+		for _, d in ipairs(map_data_mod.hero_data) do
+			if d.name and d.available_level then
+				res[tostring(d.name)] = tonumber(d.available_level) or 1
+			end
+		end
+	else
+		for k, v in pairs(HERO_UNLOCK_FALLBACK) do
+			res[k] = v
+		end
+	end
+	return res
+end
+
 local UPGRADE_COSTS = {
 	archers = { 1, 1, 2, 2, 3 },
 	barracks = { 1, 1, 2, 2, 3 },
@@ -323,21 +364,33 @@ local function register(bridge)
 				upgrades_out[tostring(k)] = tonumber(v) or 0
 			end
 		end
-		local heroes_out = {}
+		local unlocked_level = (slot.levels and #slot.levels) or 0
+		local unlock_map = get_hero_unlock_levels()
+		local all_heroes = {}
+		local unlocked_heroes = {}
 		if slot.heroes and slot.heroes.status then
 			for k, _ in pairs(slot.heroes.status) do
-				table.insert(heroes_out, tostring(k))
+				local hname = tostring(k)
+				table.insert(all_heroes, hname)
+				local req_lv = unlock_map[hname] or 1
+				if unlocked_level >= req_lv then
+					table.insert(unlocked_heroes, hname)
+				end
 			end
-			table.sort(heroes_out)
+			table.sort(all_heroes)
+			table.sort(unlocked_heroes)
 		end
 		return {
 			game_version = "kr1",
 			slot_idx = slot_idx,
+			unlocked_level = unlocked_level,
 			total_stars = total_stars,
 			spent_stars = calc_upgrade_stars(upgrades_out),
 			upgrades = upgrades_out,
 			selected_hero = slot.heroes and slot.heroes.selected or nil,
-			available_heroes = heroes_out,
+			unlocked_heroes = unlocked_heroes,
+			all_heroes = all_heroes,
+			hero_unlock_levels = unlock_map,
 			active_override = loadout_override and {
 				upgrades = loadout_override.upgrades,
 				hero = loadout_override.has_hero_override and (loadout_override.hero or "none") or nil,
@@ -404,6 +457,7 @@ local function register(bridge)
 
 		local has_hero_override = false
 		local parsed_hero = nil
+		local unlocked_level = (slot.levels and #slot.levels) or 0
 		if args and args.hero ~= nil then
 			has_hero_override = true
 			local h_req = tostring(args.hero)
@@ -413,6 +467,20 @@ local function register(bridge)
 				local valid_hero = slot.heroes and slot.heroes.status and slot.heroes.status[h_req] ~= nil
 				if not valid_hero then
 					return { ok = false, code = "INVALID_TARGET", message = "unknown hero template: " .. h_req }
+				end
+				local unlock_map = get_hero_unlock_levels()
+				local req_lv = unlock_map[h_req] or 1
+				if (not sandbox) and unlocked_level < req_lv then
+					return {
+						ok = false,
+						code = "HERO_LOCKED",
+						message = string.format(
+							"hero %s requires unlocked level %d, but slot %d is at level %d (pass --sandbox-loadout to override)",
+							h_req, req_lv, slot_idx, unlocked_level
+						),
+						required_level = req_lv,
+						unlocked_level = unlocked_level,
+					}
 				end
 				parsed_hero = h_req
 			end

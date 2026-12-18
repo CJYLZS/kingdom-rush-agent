@@ -104,54 +104,67 @@ KR1_HEROES: dict[str, HeroSpec] = {
     "hero_gerald": HeroSpec(
         "hero_gerald", "Sir Gerald Lightseeker", "tank", False, False, "physical",
         "High-armor melee tank; reflects damage (Shield of Retribution) and buffs nearby soldiers/reinforcements (Courage).",
+        unlock_level=4,
     ),
     "hero_alleria": HeroSpec(
         "hero_alleria", "Alleria Swiftwind", "ranged", True, True, "physical",
         "Fast ranged archer; Multishot AoE arrows, summons Wildcat blocker; strong early anti-air.",
+        unlock_level=6,
     ),
     "hero_malik": HeroSpec(
         "hero_malik", "Malik Hammerfury", "tank", False, False, "physical",
         "Heavy melee brawler; Hammer Smash & Earthquake AoE stuns; high HP, no armor.",
+        unlock_level=8,
     ),
     "hero_bolin": HeroSpec(
         "hero_bolin", "Bolin Farslayer", "ranged", True, True, "physical",
         "Ranged shotgunner; plants explosive mines & Tar Bomb AoE slow; slow movement speed.",
+        unlock_level=8,
     ),
     "hero_magnus": HeroSpec(
         "hero_magnus", "Magnus Spellbane", "mage", True, True, "magic",
         "Teleporting mage; Arcane Storm AoE magic rain & Mirage clones; shreds armored enemies and hits flying.",
+        unlock_level=9,
     ),
     "hero_ignus": HeroSpec(
         "hero_ignus", "Ignus", "melee_dps", False, False, "true",
         "Ultra-fast melee bruiser; Surge of Flame dash & Flaming Frenzy AoE true damage; heals on fire abilities.",
+        unlock_level=11,
     ),
     "hero_denas": HeroSpec(
         "hero_denas", "King Denas", "support", True, True, "physical",
         "Ranged support; Royal Decree buffs nearby towers' fire rate/range; Catapult Barrage AoE.",
+        unlock_level=12,
     ),
     "hero_elora": HeroSpec(
         "hero_elora", "Elora Wintersong", "mage", True, True, "magic",
         "Fast ranged frost mage; Permafrost slow + Ice Storm AoE magic spikes; elite anti-air & crowd control.",
+        unlock_level=12,
     ),
     "hero_ingvar": HeroSpec(
         "hero_ingvar", "Ingvar Bearclaw", "tank", False, False, "physical",
         "Summoner tank; Ancestor Call spawns 3 tanky Vikings & Bear Form grants huge HP/AoE cleave.",
+        unlock_level=12,
     ),
     "hero_hacksaw": HeroSpec(
         "hero_hacksaw", "Hacksaw", "tank", False, False, "physical",
         "Armored mech tank; Flying Sawblade bounce & Timber instakill on big non-boss enemies (Ogres/Trolls).",
+        unlock_level=12,
     ),
     "hero_oni": HeroSpec(
         "hero_oni", "Oni", "melee_dps", False, False, "true",
         "High-armor demon samurai; Death Strike (true damage/instakill) & Sword Torment AoE true damage.",
+        unlock_level=12,
     ),
     "hero_thor": HeroSpec(
         "hero_thor", "Thor", "melee_dps", True, False, "true",
         "Thunder bruiser; Chain Lightning (hits flying) & Thunderclap AoE stun/true damage.",
+        unlock_level=12,
     ),
     "hero_10yr": HeroSpec(
         "hero_10yr", "Ten'Shi", "mage", True, True, "mixed",
         "Teleporting hybrid; switches between ranged magic bolts and giant AoE melee form; strong global presence.",
+        unlock_level=12,
     ),
 }
 
@@ -266,7 +279,9 @@ class KR1Catalog:
         for h in KR1_HEROES.values():
             fly = "Air+Ground" if h.can_hit_flying else "GroundOnly"
             rng = "Ranged" if h.is_ranged else "Melee"
-            lines.append(f"  - `{h.template}` ({h.name}, {h.role}, {rng}, {fly}, {h.damage_type}): {h.summary}")
+            lines.append(
+                f"  - `{h.template}` ({h.name}, unlock>=L{h.unlock_level}, {h.role}, {rng}, {fly}, {h.damage_type}): {h.summary}"
+            )
         lines.extend([
             "- **Player Powers**:",
             "  - `fire_rain`: High-damage AoE meteor strike (long CD ~60-80s). Save for dense clumps or leaks.",

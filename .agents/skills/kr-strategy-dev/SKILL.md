@@ -133,7 +133,7 @@ Read the printed Markdown `RunReport` (including `Save Profile`, `Fire Rain Log`
 - `high_threats`: explicitly highlights every `BOSS`, `FLYING`, or enemy with `progress_pct >= 70%`:
   - `{ id, type, path_id, progress_pct, hp, tags, blocked }`
 - `hero`: `None` or `{ template, level, xp, dead, respawn_remaining_s, in_combat, hp, hp_max, hp_pct, path_id, progress_pct, role, can_hit_flying, is_ranged, active_skill, rally }`
-- `BaseStrategy.get_loadout(meta_state)` (optional): return `{"hero": "hero_gerald"|"none", "upgrades": {"rain": 3, ...}}` to configure pre-level loadout in memory (validated against `meta_state["total_stars"]` unless `--sandbox-loadout` is set).
+- `BaseStrategy.get_loadout(meta_state)` (optional): return `{"hero": "hero_gerald"|"none", "upgrades": {"rain": 3, ...}}` to configure pre-level loadout in memory. In default compliant mode, upgrade star cost must be `<= meta_state["total_stars"]` and `hero` must be in `meta_state["unlocked_heroes"]` (`unlocked_level >= unlock_level`); strategies cannot self-enable sandbox mode (only CLI `--sandbox-loadout` can).
 - `next_wave`: `None` or `{ group_idx, entrances: [{ path_id, enemies: [{ creep, count, hp_max, tags }] }] }`
 
 ### C. `ActionAPI` (`api` parameter in `step()`)
