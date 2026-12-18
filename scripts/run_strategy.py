@@ -1,0 +1,310 @@
+"""CLI tool for running Kingdom Rush strategy scripts at high speed and dumping map summaries.
+
+Examples:
+  # 1. Inspect a level's static map topology & kill zones before writing a strategy
+  python scripts/run_strategy.py --dump-map --level 2
+
+  # 2. Run a strategy script on Level 1 at 6x speed (auto-launches & closes game)
+  python scripts/run_strategy.py strategies/example_general.py --level 1 --speed 6
+
+  # 3. Run a general strategy across multiple levels in one game session
+  python scripts/run_strategy.py strategies/example_general.py --levels 1,2 --diff 2 --speed 6
+
+  # 4. Attach to an already-running Kingdom Rush instance (no restart overhead)
+  python scripts/run_strategy.py strategies/example_general.py --level 2 --speed 6 --attach
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import inspect
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT_DIR))
+
+from kr_agent import (
+    BaseStrategy,
+    KR1Catalog,
+    KRBridge,
+    StaticMapAnalyzer,
+    StrategyRunner,
+    launch_game,
+    render_map_png,
+    render_map_reading_guide,
+)
+
+
+def load_strategy(script_path: Path) -> Any:
+    """Dynamically load a strategy instance from a Python file.
+
+    Discovery order:
+      1. Module-level factory function `create_strategy()`
+      2. Class named `Strategy` (if defined in the module)
+      3. First subclass of `BaseStrategy` defined in the module
+      4. First class defined in the module that implements `step`
+    """
+    if not script_path.is_file():
+        raise FileNotFoundError(f"Strategy file not found: {script_path}")
+
+    mod_name = f"_kr_strategy_{script_path.stem}"
+    spec = importlib.util.spec_from_file_location(mod_name, str(script_path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load module spec from {script_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    if callable(getattr(module, "create_strategy", None)):
+        return module.create_strategy()
+
+    if hasattr(module, "Strategy"):
+        cls = getattr(module, "Strategy")
+        if inspect.isclass(cls) and cls.__module__ == mod_name:
+            return cls()
+
+    for _, obj in inspect.getmembers(module, inspect.isclass):
+        if obj.__module__ == mod_name and issubclass(obj, BaseStrategy) and obj is not BaseStrategy:
+            return obj()
+
+    for _, obj in inspect.getmembers(module, inspect.isclass):
+        if obj.__module__ == mod_name and callable(getattr(obj, "step", None)):
+            return obj()
+
+    raise ValueError(
+        f"No strategy class or create_strategy() factory found in {script_path}. "
+        "Define a subclass of BaseStrategy (or a class with a step(static_map, snapshot, api) method)."
+    )
+
+
+def parse_levels(level_arg: int | None, levels_arg: str | None) -> list[int]:
+    if levels_arg:
+        return [int(x.strip()) for x in levels_arg.split(",") if x.strip()]
+    if level_arg is not None:
+        return [int(level_arg)]
+    return [1]
+
+
+def load_baseline_reports(out_root: Path, prefix: str) -> dict[int, dict]:
+    """Load report.json files matching a previous run timestamp prefix (e.g. 20261218_125424)."""
+    result: dict[int, dict] = {}
+    if not out_root.is_dir():
+        return result
+    for d in sorted(out_root.iterdir()):
+        if d.is_dir() and d.name.startswith(prefix):
+            rfile = d / "report.json"
+            if rfile.is_file():
+                try:
+                    data = json.loads(rfile.read_text(encoding="utf-8"))
+                    lvl = int(data["level_idx"])
+                    result[lvl] = data
+                except Exception:
+                    pass
+    return result
+
+
+def _score_tuple(d: dict) -> tuple[int, int, int, int]:
+    return (
+        1 if d.get("victory") else 0,
+        int(d.get("stars", 0)),
+        int(d.get("lives_left", 0)),
+        int(d.get("waves_reached", 0)),
+    )
+
+
+def render_batch_summary(reports: list, baseline: dict[int, dict] | None = None) -> str:
+    lines = ["### Batch Summary"]
+    if baseline:
+        lines.append(
+            "| Level | Result | Stars | Lives | Wave | GameTime | AvgGold | FireRain | Leaks | vs Baseline |"
+        )
+        lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |")
+    else:
+        lines.append("| Level | Result | Stars | Lives | Wave | GameTime | AvgGold | FireRain | Leaks |")
+        lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+
+    for r in reports:
+        d = r.to_dict()
+        res_str = "ABORTED" if d.get("aborted_reason") else ("VICTORY" if d["victory"] else "DEFEAT")
+        fr_casts = d.get("power_telemetry", {}).get("fire_rain", {}).get("casts", 0)
+        fr_idle = d.get("power_telemetry", {}).get("fire_rain", {}).get("idle_ready_pct", 0)
+        leaks_cnt = len(d.get("leaks", []))
+        stalled = [
+            f"W{ws['wave']}({ws['duration_s']:.0f}s)"
+            for ws in d.get("wave_snapshots", [])
+            if (ws.get("duration_s") or 0) >= 150.0
+        ]
+        gt_str = f"{d['duration_game_s']:.0f}s" + (f" [STALL:{','.join(stalled)}]" if stalled else "")
+        row = (
+            f"| L{d['level_idx']:02d} | {res_str} | {d['stars']} | {d['lives_left']} | "
+            f"{d['waves_reached']}/{d['wave_total']} | {gt_str} | {d['avg_gold']:.0f}g | "
+            f"{fr_casts} ({fr_idle}% idle) | {leaks_cnt} |"
+        )
+        if baseline:
+            prev = baseline.get(d["level_idx"])
+            if prev is None:
+                diff_str = "N/A"
+            else:
+                cur_s, prev_s = _score_tuple(d), _score_tuple(prev)
+                prev_tag = (
+                    f"WIN {prev.get('stars',0)}★/{prev.get('lives_left',0)}hp"
+                    if prev.get("victory")
+                    else f"LOSS W{prev.get('waves_reached',0)}/{prev.get('wave_total',0)}"
+                )
+                if cur_s > prev_s:
+                    diff_str = f"IMPROVED (was {prev_tag})"
+                elif cur_s < prev_s:
+                    diff_str = f"**REGRESSED** (was {prev_tag})"
+                else:
+                    diff_str = f"SAME ({prev_tag})"
+            row += f" {diff_str} |"
+        lines.append(row)
+    return "\n".join(lines)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kingdom Rush High-Speed Strategy Runner & Map Dumper")
+    parser.add_argument("strategy", nargs="?", help="Path to Python strategy script (omit if using --dump-map)")
+    parser.add_argument("--level", type=int, default=None, help="Single level index to run (e.g. 1, 2, ...)")
+    parser.add_argument("--levels", type=str, default=None, help="Comma-separated list of levels (e.g. 1,2,3)")
+    parser.add_argument("--mode", type=int, default=1, help="Game mode: 1=Campaign, 2=Heroic, 3=Iron, 4=Endless")
+    parser.add_argument("--diff", type=int, default=2, help="Difficulty: 1=Easy, 2=Normal, 3=Veteran/Hard")
+    parser.add_argument("--slot", type=int, default=1, help="Save slot index (default: 1)")
+    parser.add_argument("--speed", type=int, default=6, help="Simulation time scale 1..16 (default: 6)")
+    parser.add_argument("--poll", type=float, default=0.06, help="Poll interval in wall seconds (default: 0.06)")
+    parser.add_argument("--max-wall", type=float, default=240.0, help="Max wall-clock seconds per level (default: 240)")
+    parser.add_argument("--port", type=int, default=17777, help="Bridge TCP port (default: 17777)")
+    parser.add_argument("--attach", action="store_true", help="Attach to an already-running game bridge")
+    parser.add_argument("--keep-open", action="store_true", help="Do not quit the game process after finishing")
+    parser.add_argument("--dump-map", action="store_true", help="Dump StaticMapSummary JSON for the target level(s) and exit")
+    parser.add_argument("--print-catalog", action="store_true", help="Print the KR1Catalog tower/counter reference and exit")
+    parser.add_argument("--out-dir", type=str, default=str(ROOT_DIR / "runs"), help="Directory to save run reports")
+    parser.add_argument(
+        "--compare",
+        type=str,
+        default=None,
+        help="Timestamp prefix in --out-dir (e.g. 20261218_125424) to diff against and detect regressions",
+    )
+    args = parser.parse_args()
+
+    catalog = KR1Catalog()
+    if args.print_catalog:
+        print(catalog.render_prompt_reference())
+        return 0
+
+    if not args.dump_map and not args.strategy:
+        parser.error("Provide a strategy script path, or use --dump-map / --print-catalog.")
+
+    levels = parse_levels(args.level, args.levels)
+    out_root = Path(args.out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    proc = None
+    if not args.attach:
+        proc = launch_game(port=args.port, windowed=True, width=960, height=540)
+
+    exit_code = 0
+    try:
+        with KRBridge(port=args.port) as bridge:
+            if args.dump_map:
+                for lvl in levels:
+                    bridge.start_level(
+                        level_idx=lvl,
+                        level_mode=args.mode,
+                        level_difficulty=args.diff,
+                        slot_idx=args.slot,
+                    )
+                    bridge.wait_for_scene("in_game", timeout=25.0)
+                    bridge.pause()
+                    raw_map = bridge.get_raw_static_map()
+                    raw_state = bridge.get_raw_state()
+                    analyzer = StaticMapAnalyzer(raw_map)
+                    summary = analyzer.build_summary()
+                    summary["initial_gold"] = raw_state["macro"]["gold"]
+                    summary["initial_lives"] = raw_state["macro"]["lives"]
+                    summary["wave_total"] = raw_state["macro"]["wave_total"]
+                    summary["powers"] = [p["id"] for p in raw_state["powers"]]
+                    summary["has_hero"] = raw_state.get("hero") is not None
+
+                    map_file = out_root / f"map_L{lvl:02d}_m{args.mode}_d{args.diff}.json"
+                    png_file = out_root / f"map_L{lvl:02d}_m{args.mode}_d{args.diff}.png"
+                    render_map_png(analyzer, png_file)
+                    summary["map_image_path"] = str(png_file)
+                    map_file.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+                    up = summary.get("upgrades", {})
+                    up_tot = sum(int(v) for v in up.values()) if up else 0
+                    print(
+                        f"=== Level {lvl} ({summary['level_name']}) | gold={summary['initial_gold']}g, "
+                        f"lives={summary['initial_lives']}, waves={summary['wave_total']}, "
+                        f"powers={summary['powers']}, hero={summary['has_hero']}, "
+                        f"upgrades={up}(total={up_tot}) ===",
+                        flush=True,
+                    )
+                    print("\n--- Visual Map & Reading Guide ---", flush=True)
+                    print(render_map_reading_guide(summary, png_file), flush=True)
+                    print(f"Full JSON saved to: {map_file}\n", flush=True)
+            else:
+                strategy_path = Path(args.strategy).resolve()
+                runner = StrategyRunner(
+                    bridge,
+                    catalog=catalog,
+                    time_scale=args.speed,
+                    poll_interval_s=args.poll,
+                    max_wall_seconds=args.max_wall,
+                )
+                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                all_won = True
+                batch_reports = []
+
+                for lvl in levels:
+                    strategy = load_strategy(strategy_path)
+                    run_dir = out_root / f"{ts}_L{lvl:02d}_{strategy_path.stem}"
+                    run_dir.mkdir(parents=True, exist_ok=True)
+                    report = runner.run_level(
+                        strategy,
+                        level_idx=lvl,
+                        level_mode=args.mode,
+                        level_difficulty=args.diff,
+                        slot_idx=args.slot,
+                        restart_if_same_level=True,
+                        battle_map_path=run_dir / "battle_overlay.png",
+                    )
+                    batch_reports.append(report)
+                    (run_dir / "report.json").write_text(
+                        json.dumps(report.to_dict(), indent=2, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+                    (run_dir / "action_log.json").write_text(
+                        json.dumps(report.action_log, indent=2, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+
+                    print(report.to_prompt_summary(), flush=True)
+                    print(f"- Full logs saved to: {run_dir}\n", flush=True)
+                    if not report.victory:
+                        all_won = False
+
+                baseline = load_baseline_reports(out_root, args.compare) if args.compare else None
+                print(render_batch_summary(batch_reports, baseline), flush=True)
+
+                if not all_won:
+                    exit_code = 2
+
+            if not args.attach and not args.keep_open:
+                bridge.quit_game()
+    finally:
+        if proc is not None and not args.keep_open:
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.terminate()
+
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

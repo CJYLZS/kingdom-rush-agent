@@ -1,0 +1,192 @@
+---
+name: kr-strategy-dev
+description: >-
+  Workflow and API guide for developing, simulating, and iteratively refining
+  rule-based Python strategies for Kingdom Rush using high-speed live evaluation
+  and structured post-mortem RunReports. Activate when asked to write, test,
+  debug, or optimize a Kingdom Rush strategy or clear a Kingdom Rush level.
+---
+
+# Kingdom Rush Strategy Development & Post-Mortem Refinement Skill
+
+Use this skill to develop Python rule strategies for Kingdom Rush through a fast,
+non-pausing **Write -> High-Speed Sim -> Post-Mortem Diagnose -> Refine** loop.
+
+The architecture is **game-version decoupled**: strategies only read normalized
+`static_map` + `snapshot` dicts and call semantic `ActionAPI` methods (never raw
+pixel coordinates or engine internals), so strategies port cleanly across
+Kingdom Rush versions.
+
+---
+
+## Core Design Principle: One Strategy Per Level + Shared Modules
+
+**Do NOT try to force one monolithic strategy script to clear every level.**
+Kingdom Rush levels have distinct road topologies, chokepoints, tower tier locks, and enemy wave timings; tuning one shared heuristic across all maps often causes regressions on previously solved levels.
+
+Instead, follow a two-layer organization under `strategies/`:
+- **Shared tactical core (`strategies/common.py`)**: Reuse cross-level primitives (`TacticalMicro`: smart Fire Rain + stalemate breaking, unblocked-enemy Reinforcements interception, hero kiting, barrack rally tuning, wave pacing, `tower_family`, `base_tower_cost`).
+- **Per-level strategy (`strategies/levelXX.py`)**: Write a dedicated strategy for each target level based on its `--dump-map` layout (custom opening blueprint, chokepoint slots, rally points, upgrade order, and wave counters), importing `strategies/common.py` for micro-management.
+
+---
+
+## 1. Standard Iteration Workflow
+
+### Step 1: Inspect the Level Map PNG, Save Profile & Tower Catalog
+Before writing `v1`, dump the level's tactical PNG (`runs/map_LXX_mX_dX.png`), structured reading guide, Kill Zones, starting gold, available powers, and current save-slot `upgrades` / `hero` state:
+
+```bash
+python scripts/run_strategy.py --dump-map --level 4 --mode 1 --diff 2
+```
+
+**Always visually inspect the generated `map_LXX_mX_dX.png` using `read_file`** alongside the printed `Road Flow & Slot Order` guide so you understand road curvature, merges, barrack rally radius (`barrack_rally_range` / `coverage_rally`), and exact `slot_id` positions before writing code. Also note the printed `upgrades` and `hero` status (e.g., on a 0-upgrade / 0-hero save, Fire Rain and Reinforcements are significantly weaker than on a maxed save).
+
+To review tower costs, damage types, anti-air rules, and Lv4 specializations:
+
+```bash
+python scripts/run_strategy.py --print-catalog
+```
+
+### Step 2: Write or Edit a Per-Level Strategy Script
+Create a dedicated file under `strategies/` (e.g. `strategies/level04.py`)
+subclassing `BaseStrategy` and reusing `TacticalMicro` from `strategies/common.py`:
+
+```python
+from typing import Any
+from kr_agent import ActionAPI, BaseStrategy
+from strategies.common import TacticalMicro, base_tower_cost, tower_family
+
+class Level04Strategy(BaseStrategy):
+    def __init__(self) -> None:
+        self.micro = TacticalMicro()
+
+    def on_start(self, static_map: dict[str, Any]) -> None:
+        self.micro.reset()
+        ...
+
+    def step(self, static_map: dict[str, Any], snapshot: dict[str, Any], api: ActionAPI) -> None:
+        self.micro.observe(snapshot)
+        self.micro.use_powers(snapshot, api)
+        self.micro.micro_hero(snapshot, api)
+        ...
+```
+
+### Step 3: Run High-Speed Simulation (No Pausing)
+Run the strategy at `6x–8x` speed (supports `1..16`), and use `--compare <prev_timestamp>` to verify improvements and prevent regressions:
+
+```bash
+# Single level (auto-launches game, runs at 8x, prints RunReport, exits cleanly)
+python -u scripts/run_strategy.py strategies/level04.py --level 4 --mode 1 --diff 2 --speed 8
+
+# Compare against a previous run batch in runs/
+python -u scripts/run_strategy.py strategies/level04.py --level 4 --speed 8 --compare 20261218_130113
+```
+
+- Exit code `0` = all levels won; exit code `2` = at least one defeat.
+- Full artifacts are saved to `runs/<timestamp>_L<level>_<name>/` (`report.json`, `action_log.json`, and `battle_overlay.png`).
+- **Fast iteration tip**: `--keep-open` + `--attach` skips game startup overhead across runs, but only when the game process stays alive (e.g. in a persistent terminal or chained in a single shell invocation; separate non-persistent subshells on Windows will close the child game process on exit).
+
+### Step 4: Diagnose the `RunReport` & `battle_overlay.png`, then Refine
+Read the printed Markdown `RunReport` (including `Save Profile`, `Fire Rain Log`, and per-path `Wave-by-Wave Battle Matrix`) **and inspect `battle_overlay.png` with `read_file`** (shows built towers, translucent attack ranges, barrack rally dashed lines & yellow diamonds `R:P#@#%`, red blind-spot glow, and leak path badges). Identify the exact root cause, patch the strategy script, and re-run until you hit Victory (or 3 Stars / target difficulty).
+
+---
+
+## 2. Strategy API Reference
+
+### A. `static_map` (exported once per level in `on_start` and passed to `step`)
+- `level_idx`, `level_name`, `level_mode`, `level_difficulty`
+- `upgrades`: dict of current save-slot upgrade levels (e.g. `archers`, `barracks`, `engineers`, `mages`, `rain`, `reinforcements`)
+- `has_hero` (`bool`), `barrack_rally_range` (`float`, exact rally radius in px, e.g. `145` in KR1)
+- `paths`: list of `{ path_id, active, length_px, start_xy, end_xy, connected_to }`
+- `shared_segments`: list of road segments where multiple paths overlap (`type`: `SHARED_START` / `SHARED_MERGE`, `paths`, `slots`)
+- `slots`: list of:
+  - `slot_id` (`str`, e.g. `"3"`)
+  - `blocked` (`bool`), `unblock_price` (`int`)
+  - `coverage_std` / `coverage_long` / `coverage_rally`: list of `{ path_id, start_pct, end_pct }` (normalized `0.0 ~ 100.0` along road; always use `coverage_rally` when choosing barrack rally points)
+  - `total_coverage_pct` (`float`)
+  - `neighbors`: list of adjacent / crossfire `slot_id`s
+  - `default_rally`: `{ path_id, progress_pct }`
+- `top_kill_zone_slots`: slots ranked by coverage + neighbor crossfire `{ slot_id, score, paths_covered }`
+
+### B. `snapshot` (fresh battle state on every `step()`)
+- `macro`:
+  - `gold`, `lives`, `wave`, `wave_total`, `tick`, `tick_ts`
+  - `can_call_next_wave` (`bool`), `next_wave_countdown_s` (`float | None`)
+  - `active_enemies` (`int`), `max_enemy_progress_pct` (`float`)
+  - `outcome` (`None` while running)
+- `powers`: list of `{ id, ready, mode, cooldown_remaining }` (`"fire_rain"`, `"reinforcements"`, etc.)
+- `towers`: list of built towers:
+  - `slot_id`, `template`, `type`, `level`, `spent`, `can_be_sold`, `is_building`
+  - `rally`: `{ path_id, progress_pct }` (for barracks)
+  - `soldiers`: `"alive/max"` (for barracks)
+  - `powers`: `{ skill_name: { level, max_level } }` (for Lv4 towers)
+  - `upgrades`: list of `{ action, target, result, price, affordable }` (already filtered for `locked_towers`!)
+- `empty_slots`: list of empty `slot_id`s
+- `blocked_slots`: list of blocked `slot_id`s
+- `enemy_clusters`: sorted front-most first (`avg_progress_pct` desc):
+  - `{ cluster_id, path_id, progress_range, avg_progress_pct, count, blocked_count, total_hp, types, tags }`
+- `high_threats`: explicitly highlights every `BOSS`, `FLYING`, or enemy with `progress_pct >= 70%`:
+  - `{ id, type, path_id, progress_pct, hp, tags, blocked }`
+- `hero`: `None` or `{ template, level, dead, hp, hp_max, hp_pct, path_id, progress_pct, rally }`
+- `next_wave`: `None` or `{ group_idx, entrances: [{ path_id, enemies: [{ creep, count, hp_max, tags }] }] }`
+
+### C. `ActionAPI` (`api` parameter in `step()`)
+Every method returns `ActionResult(ok: bool, code: str, message: str, data: dict)`.
+Common failure codes: `INSUFFICIENT_GOLD`, `ON_COOLDOWN`, `LOCKED`, `INVALID_TARGET`, `INVALID_POS`, `OUT_OF_RANGE`, `BUSY`, `HERO_DEAD`, `UNAVAILABLE`.
+
+- `api.build_tower(slot_id, tower_type)` — `tower_type` can be `"archer"`, `"barrack"`, `"mage"`, `"artillery"`, or exact template name.
+- `api.upgrade_tower(slot_id, target=None)` — auto-selects linear Lv1->Lv2->Lv3 when `target=None`; pass specialization/skill name (e.g. `"ranger"`, `"tesla"`, `"poison"`) for Lv4/skills.
+- `api.sell_tower(slot_id)` — 100% refund before Wave 1, partial refund after.
+- `api.set_rally_point(slot_id, path_id, progress_pct)` — move barracks rally within its range.
+- `api.cast_fire_rain(path_id, progress_pct, lead_pct=0.0)`
+- `api.cast_fire_rain_on_cluster(cluster, lead_pct=3.5)` — automatically reduces lead offset if enemies are blocked by soldiers.
+- `api.spawn_reinforcements(path_id, progress_pct)` — spawns 2 blockers on road.
+- `api.move_hero(path_id, progress_pct)`
+- `api.call_next_wave()` — starts Wave 1 or calls next wave early for bonus gold + power cooldown reduction.
+
+---
+
+## 3. Coding Rules & Best Practices for Strategies
+
+1. **Keep `step()` fast and non-blocking**: Never call `time.sleep()`. Execute at most 1–2 economy actions per `step()` and `return` after building/upgrading so the next poll reflects updated gold/state.
+2. **Respect `is_building` and `upgrades`**: Always skip towers with `t.get("is_building")`, and check `t.get("upgrades", [])` (which respects level-locked upgrades like Level 1's Lv2 lock).
+3. **Avoid spamming failed actions**: Check `gold >= price`, `power["ready"]`, and `macro["can_call_next_wave"]` before calling `api.*`, and throttle repeated hero/rally moves (e.g. only move when target changed by `> 8%`).
+4. **Stay version-decoupled**: Prefer `static_map["top_kill_zone_slots"]`, `coverage_std`, and `snapshot["next_wave"]` over hardcoded pixel coordinates or level-specific hacks whenever possible.
+
+---
+
+## 4. Post-Mortem Diagnosis Playbook (Reading `RunReport`)
+
+When a run ends in `DEFEAT`, `ABORTED`, or `< 3 stars`, diagnose **all** of the following before editing code (to avoid partial diagnosis and regressions):
+
+1. **Check `Save Profile` first (`upgrades` & `hero`)**:
+   - Confirm the save-slot upgrade levels and hero availability before tuning thresholds. On a 0-upgrade / 0-hero save, Fire Rain and Reinforcements have much lower output, so tower DPS & chokepoint positioning carry more weight.
+2. **`runtime_errors` / `aborted_reason` non-empty**: Fix the Python traceback first. Never tune tactics on a run with script errors.
+3. **`failed_by_code` & `Failed Actions`**:
+   - `INSUFFICIENT_GOLD` -> check `u["affordable"]` or tower cost before calling.
+   - `OUT_OF_RANGE` / `INVALID_POS` -> keep `set_rally_point` strictly inside the slot's **`coverage_rally`** interval (not `coverage_std`, since `barrack_rally_range` is smaller than standard tower range), and keep road casts within `5.0 ~ 89.5%`.
+   - `BUSY` -> check `not t.get("is_building")`.
+4. **Check `Powers` telemetry, `Fire Rain Log`, and `powers_ready_unused` during leaks**:
+   - If `fire_rain` has high `idle_ready_pct` (> 40%) or `powers_ready_unused` > 0 during leaks, your trigger threshold is too strict — cast earlier on urgent threats or stalled healers.
+   - Inspect **`Fire Rain Log`** (`W##@##s(P#@##%->###hp/#k)`) to catch wasted casts (e.g., low damage/kills on stray weak units right before a heavy wave like Ogres/Bosses) and adjust cluster thresholds or wave timing accordingly.
+   - If `STALL` appears in `Batch Summary` (a wave lasts `>= 150s`), a self-healing / high-resist enemy (e.g. `enemy_shaman` with `HIGH_MAGIC_RES`) is stalled against barracks without matching DPS; counter with physical DPS or use `fire_rain` to break stalemates.
+5. **High `max_idle_gold` or `avg_gold` (> 180g) / `avg_gold_on_leak`**:
+   - Check `empty` count in `Wave-by-Wave Battle Matrix`. If upgrades are locked (e.g. Level 1/3) or you are saving too long for an expensive upgrade while leaking, expand to empty Kill Zone slots or take cheaper DPS upgrades first.
+6. **Inspect `leak_breakdown` (`by_path`, `by_enemy`), per-path `Wave-by-Wave Battle Matrix`, and individual `leaks`**:
+   - Use the per-path `enemies` (`P1:ogre`, `P2:fat_orc`) and `LEAK` breakdown in `Wave-by-Wave Battle Matrix` to see exactly which lane and enemy type overloaded your defense on each wave.
+   - `ARMOR_*` / `HIGH_ARMOR` -> add/upgrade **Mages** (or Rangers Poison / Sorcerer armor shred) covering that `path_id`.
+   - `MAGIC_RES_*` / `HIGH_MAGIC_RES` -> add/upgrade **Archers** or **Artillery**.
+   - `FLYING` -> build **Archers / Mages / Tesla x104** (standard Artillery & Barracks cannot hit flying!).
+   - Large unblocked swarm broke through -> add **Barracks + Artillery** at a shared Kill Zone covering that `path_id` and intercept unblocked units with `spawn_reinforcements`.
+7. **Inspect Deep Telemetry (`Barracks`, `Gold Idle Bottlenecks`, `Final Coverage`, `Stall Events`) & `battle_overlay.png`**:
+   - `Barracks` `wiped > 25%` -> upgrade barracks or add a second blocker / artillery splash so soldiers don't melt.
+   - Check **barrack rally markers** (yellow diamond + dashed cyan line, `R:P#@#%`) on `battle_overlay.png` to verify soldiers actually stand inside overlapping Artillery/Mage range rings and cover both lanes at merges.
+   - `Gold Idle Bottlenecks (>=120g for >=20s)` -> an expensive upgrade in your queue is blocking economy; insert cheaper Lv1/Lv2 milestones ahead of it.
+   - `BLIND_SPOTS` & `battle_overlay.png` -> inspect the PNG visually to spot uncovered red-glow road segments, range gaps, and empty slots, then add crossfire towers there.
+   - Use offline analyzer without relaunching the game:
+     ```bash
+     python scripts/analyze_run.py runs/<run_dir> --waves 9-13
+     python scripts/analyze_run.py --diff runs/<baseline_dir> runs/<candidate_dir>
+     ```
+8. **Prevent Regressions (`--compare`)**:
+   - After editing a strategy, always re-run with `--compare <prev_timestamp>` to verify `Batch Summary` shows no `REGRESSED` levels before accepting the change.
