@@ -19,6 +19,31 @@ Kingdom Rush versions.
 
 ---
 
+## Quick Start (First 60 Seconds — Read This First!)
+
+When assigned a level (e.g. Level `N`, default `--mode 1` Campaign, `--diff 2` Normal):
+1. **Recon in 2 commands** (add `--stage-budget` when jumping directly to Level `N > 1` so you get compliant progression stars `(N-1)*3` and `unlocked_level=N` without modifying save files):
+   ```bash
+   python -u scripts/run_strategy.py --dump-map --level 5 --mode 1 --diff 2 --stage-budget
+   python -u scripts/run_strategy.py --print-catalog
+   ```
+   - `--dump-map` prints everything you need: `gold`, `lives`, `waves`, `powers`, `slot_stars`, `unlocked_lv`, `unlocked_heroes`, `max_upgrade_level`, `locked_towers`, `prebuilt_towers`, `coverage_rally`, `Road Flow & Slot Order`, and `map_LXX_mX_dX.png`.
+   - **NEVER waste turns reading `decompiled/`, `lua/`, or `kr_agent/` source code** or writing scripts to parse game archives.
+2. **Create `strategies/levelNN.py`** subclassing `BaseStrategy` and reusing `strategies/common.py` (`TacticalMicro`). Check `locked_towers` and `prebuilt_towers` before designing `wave0_ready` so Wave 1 always starts cleanly.
+3. **Simulate at 8x** (use the same `--stage-budget` flag if enabled above):
+   ```bash
+   python -u scripts/run_strategy.py strategies/level05.py --level 5 --mode 1 --diff 2 --speed 8 --stage-budget
+   ```
+   - *Execution environment note*: `run_strategy.py` launches the local Steam game binary, talks over loopback TCP `127.0.0.1:17777`, and writes artifacts to `runs/`. In sandboxed shells (e.g. `workspace-write`), run `python -u scripts/run_strategy.py ...` directly and request escalation if prompted — do not waste turns probing workarounds.
+4. **Diagnose `RunReport` + `battle_overlay.png`**, patch `strategies/levelNN.py`, and re-run with `--compare <prev_timestamp>`.
+
+### Loadout Modes (Strictly No Cheating)
+- **Direct level jump (`--stage-budget`, recommended)**: Memory-only compliant progression (`unlocked_level=N`, `total_stars=(N-1)*3`, override stars per level with `--stars-per-level`).
+- **Real save slot (default, no flag)**: Strictly limited to the save file's actual `total_stars` and `unlocked_level`.
+- **Sandbox (`--sandbox-loadout`)**: Human/CLI-only experiment mode. **Do NOT use unless the user explicitly asks for it.**
+
+---
+
 ## Core Design Principle: One Strategy Per Level + Shared Modules
 
 **Do NOT try to force one monolithic strategy script to clear every level.**
@@ -168,7 +193,7 @@ Common failure codes: `INSUFFICIENT_GOLD`, `ON_COOLDOWN`, `LOCKED`, `INVALID_TAR
 
 1. **Keep `step()` fast and non-blocking**: Never call `time.sleep()`. Execute at most 1–2 economy actions per `step()` and `return` after building/upgrading so the next poll reflects updated gold/state.
 2. **Respect `is_building` and `upgrades`**: Always skip towers with `t.get("is_building")`, and check `t.get("upgrades", [])` (which respects level-locked upgrades like Level 1's Lv2 lock).
-3. **Avoid spamming failed actions**: Check `gold >= price`, `power["ready"]`, and `macro["can_call_next_wave"]` before calling `api.*`, and throttle repeated hero/rally moves (e.g. only move when target changed by `> 8%`).
+3. **Avoid spamming failed actions & Wave 0 deadlocks**: Check `gold >= price`, `power["ready"]`, and `macro["can_call_next_wave"]` before calling `api.*`, and throttle repeated hero/rally moves (e.g. only move when target changed by `> 8%`). **Never** gate `wave0_ready` on a tower/upgrade listed in `locked_towers` or a pre-built special tower with empty `upgrades=[]` — the runner will fail-fast after 10s idle with `wave0_stuck_no_start`.
 4. **Stay version-decoupled**: Prefer `static_map["top_kill_zone_slots"]`, `coverage_std`, and `snapshot["next_wave"]` over hardcoded pixel coordinates or level-specific hacks whenever possible.
 
 ---
