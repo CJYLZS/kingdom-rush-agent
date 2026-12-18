@@ -294,6 +294,29 @@ local function active_override()
 	return loadout_explicit or loadout_baseline
 end
 
+local function normalize_level_mode(value)
+	local n = tonumber(value)
+	if not n then
+		return nil
+	end
+	return math.floor(n)
+end
+
+-- Star budget granted by a compliant direct jump to stage_level.
+-- Campaign: (stage_level - 1) * stars_per_level.
+-- Heroic / Iron: the campaign level itself must already be cleared with 3 stars
+-- before the mode unlocks, so include that level's stars: stage_level * stars_per_level.
+local function stage_budget_stars(stage_level, stars_per_level, level_mode)
+	local lvl = math.floor(tonumber(stage_level) or 0)
+	local spl = math.max(0, math.floor(tonumber(stars_per_level) or 3))
+	local mode = normalize_level_mode(level_mode) or 1
+	local star_levels = lvl - 1
+	if mode == 2 or mode == 3 then
+		star_levels = lvl
+	end
+	return math.max(0, star_levels) * spl
+end
+
 local function build_stage_baseline(ctx)
 	return {
 		upgrades = blank_upgrades(),
@@ -305,6 +328,7 @@ local function build_stage_baseline(ctx)
 		stage_level = ctx.stage_level,
 		stars_per_level = ctx.stars_per_level,
 		slot_idx = ctx.slot_idx,
+		level_mode = ctx.level_mode or 1,
 		implicit = true,
 	}
 end
@@ -336,10 +360,12 @@ local function install_save_guard()
 	save_guard_installed = true
 	orig_save_slot = storage.save_slot
 	-- While a loadout override or a stage-budget baseline is armed, never
-	-- persist a slot. This protects the user's slot_*.lua even if the game
-	-- reaches a victory/defeat auto-save during a simulated run.
+	-- persist a slot. Default is to always block saves made through the bridge
+	-- (KR_ALLOW_SAVE=1 opts out, matching the KR1 guard), so all modes
+	-- (1/2/3) keep protecting the user's slot_*.lua even if the game reaches a
+	-- victory/defeat auto-save during a simulated run.
 	storage.save_slot = function(self, data_table, idx, should_sync, ...)
-		if active_override() then
+		if os.getenv("KR_ALLOW_SAVE") ~= "1" then
 			save_suppressed = save_suppressed + 1
 			return false
 		end
@@ -779,6 +805,8 @@ local function register(bridge)
 
 		local req_stage = tonumber(args.stage_level)
 		local req_spl = tonumber(args.stars_per_level) or 3
+		local passed_mode = normalize_level_mode(args.level_mode)
+		local req_mode = passed_mode or (stage_context and stage_context.level_mode) or 1
 		if req_stage and req_stage >= 1 then
 			req_stage = math.floor(req_stage)
 			req_spl = math.max(0, math.floor(req_spl))
@@ -786,12 +814,14 @@ local function register(bridge)
 				stage_level = req_stage,
 				stars_per_level = req_spl,
 				slot_idx = slot_idx,
+				level_mode = req_mode,
 			}
 			loadout_baseline = build_stage_baseline(stage_context)
 			if loadout_explicit
 				and (loadout_explicit.budget_mode ~= "stage_budget"
 					or loadout_explicit.stage_level ~= req_stage
 					or loadout_explicit.stars_per_level ~= req_spl
+					or (normalize_level_mode(loadout_explicit.level_mode) or 1) ~= req_mode
 					or loadout_explicit.slot_idx ~= slot_idx)
 			then
 				loadout_explicit = nil
@@ -807,7 +837,7 @@ local function register(bridge)
 		local budget_mode, total_stars, unlocked_level, stage_level_out, spl_out
 		if req_stage then
 			budget_mode = "stage_budget"
-			total_stars = math.max(0, req_stage - 1) * req_spl
+			total_stars = stage_budget_stars(req_stage, req_spl, req_mode)
 			unlocked_level = req_stage
 			stage_level_out = req_stage
 			spl_out = req_spl
@@ -819,7 +849,7 @@ local function register(bridge)
 			spl_out = ov.stars_per_level
 		elseif ov and ov.budget_mode == "stage_budget" and ov.stage_level then
 			budget_mode = "stage_budget"
-			total_stars = math.max(0, ov.stage_level - 1) * (ov.stars_per_level or 3)
+			total_stars = stage_budget_stars(ov.stage_level, ov.stars_per_level or 3, ov.level_mode or 1)
 			unlocked_level = ov.stage_level
 			stage_level_out = ov.stage_level
 			spl_out = ov.stars_per_level
@@ -873,6 +903,7 @@ local function register(bridge)
 			budget_mode = budget_mode,
 			stage_level = stage_level_out,
 			stars_per_level = spl_out,
+			level_mode = passed_mode or (ov and ov.level_mode) or (req_stage and req_mode) or nil,
 			unlocked_level = unlocked_level,
 			total_stars = total_stars,
 			slot_unlocked_level = slot_unlocked_level,
@@ -895,6 +926,7 @@ local function register(bridge)
 				budget_mode = ov.budget_mode,
 				stage_level = ov.stage_level,
 				stars_per_level = ov.stars_per_level,
+				level_mode = ov.level_mode,
 				implicit = ov.implicit == true,
 			} or nil,
 			saves_suppressed = save_suppressed,
@@ -906,6 +938,7 @@ local function register(bridge)
 		if args.clear then
 			loadout_explicit = nil
 			local clear_stage = tonumber(args.stage_level)
+			local clear_mode = normalize_level_mode(args.level_mode)
 			if clear_stage and clear_stage >= 1 then
 				local clear_spl = math.max(0, math.floor(tonumber(args.stars_per_level) or 3))
 				local clear_slot_idx = tonumber(args.slot_idx) or (storage and storage.active_slot_idx) or 1
@@ -913,16 +946,25 @@ local function register(bridge)
 					stage_level = math.floor(clear_stage),
 					stars_per_level = clear_spl,
 					slot_idx = clear_slot_idx,
+					level_mode = clear_mode or (stage_context and stage_context.level_mode) or 1,
 				}
+			elseif stage_context and clear_mode then
+				stage_context.level_mode = clear_mode
 			end
 			loadout_baseline = stage_context and build_stage_baseline(stage_context) or nil
-			return {
+			local clear_res = {
 				ok = true,
 				code = "OK",
 				message = stage_context and "loadout override cleared (stage-budget baseline retained)" or "loadout override cleared",
 				stage_budget_retained = stage_context ~= nil,
 				active_override = active_override() ~= nil,
 			}
+			if clear_mode ~= nil then
+				clear_res.level_mode = clear_mode
+			elseif stage_context and stage_context.level_mode then
+				clear_res.level_mode = stage_context.level_mode
+			end
+			return clear_res
 		end
 		if not ensure_storage() then
 			return { ok = false, code = "UNAVAILABLE", message = "storage module unavailable" }
@@ -936,6 +978,7 @@ local function register(bridge)
 		local sandbox = args.sandbox == true
 		local passed_stage = tonumber(args.stage_level)
 		local passed_spl = tonumber(args.stars_per_level) or 3
+		local passed_mode = normalize_level_mode(args.level_mode)
 		local using_stage = nil
 		if not sandbox then
 			if passed_stage and passed_stage >= 1 then
@@ -945,11 +988,16 @@ local function register(bridge)
 					stage_level = passed_stage,
 					stars_per_level = passed_spl,
 					slot_idx = slot_idx,
+					level_mode = passed_mode or (stage_context and stage_context.level_mode) or 1,
 				}
 				stage_context = using_stage
 				loadout_baseline = build_stage_baseline(stage_context)
 			elseif stage_context and stage_context.slot_idx == slot_idx then
 				using_stage = stage_context
+				if passed_mode then
+					using_stage.level_mode = passed_mode
+					loadout_baseline = build_stage_baseline(using_stage)
+				end
 			end
 		end
 
@@ -967,7 +1015,7 @@ local function register(bridge)
 			end
 		elseif using_stage then
 			budget_mode = "stage_budget"
-			total_stars = math.max(0, using_stage.stage_level - 1) * using_stage.stars_per_level
+			total_stars = stage_budget_stars(using_stage.stage_level, using_stage.stars_per_level, using_stage.level_mode)
 			unlocked_level = using_stage.stage_level
 		else
 			budget_mode = "slot"
@@ -1087,6 +1135,7 @@ local function register(bridge)
 			budget_mode = budget_mode,
 			stage_level = using_stage and using_stage.stage_level or (sandbox and passed_stage or nil),
 			stars_per_level = using_stage and using_stage.stars_per_level or (sandbox and passed_spl or nil),
+			level_mode = passed_mode or (using_stage and using_stage.level_mode) or nil,
 			slot_idx = slot_idx,
 		}
 		local effective_hero = parsed_hero or default_hero or (slot.heroes and slot.heroes.selected) or nil
@@ -1101,6 +1150,7 @@ local function register(bridge)
 			budget_mode = budget_mode,
 			stage_level = using_stage and using_stage.stage_level or nil,
 			stars_per_level = using_stage and using_stage.stars_per_level or nil,
+			level_mode = passed_mode or (using_stage and using_stage.level_mode) or nil,
 			stars_cost = calc_upgrade_stars(parsed_upgrades or slot.upgrades or {}),
 			available_stars = total_stars,
 			unlocked_level = unlocked_level,
@@ -1215,6 +1265,7 @@ local function register(bridge)
 			barrack_rally_range = rally_range,
 			max_upgrade_level = max_up_lv,
 			locked_towers = sorted_locked_towers(st),
+			locked_hero = (st.level and st.level.locked_hero == true) or false,
 			locked_powers = sorted_locked_powers(st),
 			upgrades = upgrades_out,
 			prebuilt_towers = prebuilt_out,

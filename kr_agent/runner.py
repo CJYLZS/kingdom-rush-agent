@@ -15,7 +15,7 @@ from typing import Any, Protocol
 from .actions import ActionAPI
 from .bridge import KRBridge
 from .catalog.base import GameCatalog
-from .observation import ObservationBuilder, StaticMapAnalyzer
+from .observation import ObservationBuilder, StaticMapAnalyzer, level_mode_name
 from .visualizer import render_battle_overlay_png, render_battle_reading_guide
 
 
@@ -38,6 +38,15 @@ class BaseStrategy:
 
     def step(self, static_map: dict[str, Any], snapshot: dict[str, Any], api: ActionAPI) -> None:
         raise NotImplementedError
+
+
+def _victory_status(level_mode: int, stars: int, lives_left: int) -> str:
+    """Mode-aware victory label used by RunReport.to_prompt_summary()."""
+    if level_mode == 2:
+        return f"HEROIC CLEARED ({lives_left} life left)"
+    if level_mode == 3:
+        return f"IRON CLEARED ({lives_left} life left)"
+    return f"VICTORY ({stars} stars, {lives_left} lives left)"
 
 
 @dataclass
@@ -70,6 +79,10 @@ class RunReport:
     loadout_applied: dict[str, Any] | None = None
     fire_rain_casts: list[dict[str, Any]] = field(default_factory=list)
     wave_snapshots: list[dict[str, Any]] = field(default_factory=list)
+    time_slice_snapshots: list[dict[str, Any]] = field(default_factory=list)
+    locked_hero: bool = False
+    max_upgrade_level: int = 5
+    locked_towers: list[str] = field(default_factory=list)
     action_summary: dict[str, Any] = field(default_factory=dict)
     action_log: list[dict[str, Any]] = field(default_factory=list)
     runtime_errors: list[str] = field(default_factory=list)
@@ -105,6 +118,10 @@ class RunReport:
             "loadout_applied": self.loadout_applied,
             "fire_rain_casts": self.fire_rain_casts,
             "wave_snapshots": self.wave_snapshots,
+            "time_slice_snapshots": self.time_slice_snapshots,
+            "locked_hero": self.locked_hero,
+            "max_upgrade_level": self.max_upgrade_level,
+            "locked_towers": self.locked_towers,
             "action_summary": self.action_summary,
             "runtime_errors": self.runtime_errors,
             "aborted_reason": self.aborted_reason,
@@ -115,19 +132,35 @@ class RunReport:
         if self.aborted_reason:
             status = f"ABORTED ({self.aborted_reason}) on Wave {self.waves_reached}/{self.wave_total}"
         elif self.victory:
-            status = f"VICTORY ({self.stars} stars, {self.lives_left} lives left)"
+            status = _victory_status(self.level_mode, self.stars, self.lives_left)
         else:
             status = f"DEFEAT on Wave {self.waves_reached}/{self.wave_total}"
+        mode_name = level_mode_name(self.level_mode)
         up_total = sum(int(v) for v in self.upgrades.values()) if self.upgrades else 0
         up_str = (
             f"upgrades={self.upgrades} (total_lv={up_total})"
             if self.upgrades
             else "upgrades=N/A"
         )
+        hero_attempted = False
+        if self.locked_hero:
+            applied_hero = str((self.loadout_applied or {}).get("hero") or "").strip().lower()
+            if applied_hero not in ("", "none", "null"):
+                hero_attempted = True
+            if self.has_hero or self.hero_telemetry:
+                hero_attempted = True
+            if not hero_attempted and any(
+                "hero" in str(a.get("action", "")).lower() for a in self.action_log
+            ):
+                hero_attempted = True
         hero_label = (
-            self.hero_telemetry.get("template", "True")
-            if self.has_hero and self.hero_telemetry
-            else str(self.has_hero)
+            "LOCKED(mode)"
+            if self.locked_hero and hero_attempted
+            else (
+                self.hero_telemetry.get("template", "True")
+                if self.has_hero and self.hero_telemetry
+                else str(self.has_hero)
+            )
         )
         override_tag = ""
         if self.loadout_applied:
@@ -140,11 +173,20 @@ class RunReport:
             else:
                 mode_tag = "compliant"
             override_tag = f" [loadout={mode_tag}]"
+        profile_parts = [
+            up_str,
+            f"max_up_lv={self.max_upgrade_level}",
+            f"hero={hero_label}{override_tag}",
+        ]
+        if self.locked_hero:
+            profile_parts.append("locked_hero=True")
+        if self.locked_towers:
+            profile_parts.append(f"locked_towers={self.locked_towers}")
         lines = [
             f"### Run Result: {status}",
-            f"- Level {self.level_idx} (mode={self.level_mode}, diff={self.level_difficulty}) | "
+            f"- Level {self.level_idx} ({mode_name}/mode={self.level_mode}, diff={self.level_difficulty}) | "
             f"Game time: {self.duration_game_s:.1f}s (wall {self.duration_wall_s:.1f}s @ {self.time_scale}x)",
-            f"- Save Profile: {up_str} | hero={hero_label}{override_tag}",
+            f"- Save Profile: {' | '.join(profile_parts)}",
             f"- Economy: max_idle_gold={self.max_idle_gold}g, avg_gold={self.avg_gold:.0f}g",
             f"- Actions: total={self.action_summary.get('total', 0)}, "
             f"ok={self.action_summary.get('ok', 0)}, "
@@ -238,7 +280,24 @@ class RunReport:
                     f"(left={lk['lives_after']}, gold={lk['gold']}g, ready={lk.get('powers_ready', [])}, "
                     f"barracks={lk.get('barracks', {})}) | top_threat={lk['threats'][0] if lk['threats'] else None}"
                 )
-        if self.wave_snapshots:
+        if self.wave_total == 1 and self.time_slice_snapshots:
+            lines.append("- **Time-Slice Battle Matrix (30s buckets for single-wave mode)**:")
+            for ts in self.time_slice_snapshots:
+                start_s = float(ts.get("start_s", 0.0))
+                end_s = float(ts.get("end_s", 0.0))
+                acts_ts = ts.get("build_upgrade_actions") or []
+                act_ts_str = f" | built/up={acts_ts}" if acts_ts else ""
+                enemies_ts = ts.get("enemies_seen") or {}
+                enemy_ts_str = f" | enemies={enemies_ts}" if enemies_ts else ""
+                leaks_ts = ts.get("leaks_summary") or {}
+                leak_ts_str = f" | LEAK:{leaks_ts}" if leaks_ts else ""
+                lost_ts = int(ts.get("lives_lost", 0) or 0)
+                lost_ts_str = f" | lives_lost={lost_ts}" if lost_ts else ""
+                lines.append(
+                    f"  - {start_s:.0f}-{end_s:.0f}s (end_gold={ts.get('end_gold', 0)}g, "
+                    f"end_lives={ts.get('end_lives', '?')}){act_ts_str}{enemy_ts_str}{leak_ts_str}{lost_ts_str}"
+                )
+        elif self.wave_snapshots:
             lines.append("- **Wave-by-Wave Battle Matrix (no truncation)**:")
             for ws in self.wave_snapshots:
                 dur = ws.get("duration_s")
@@ -316,6 +375,7 @@ class StrategyRunner:
                 slot_idx=slot_idx,
                 stage_level=stage_lvl_arg,
                 stars_per_level=stars_per_level,
+                level_mode=level_mode,
             )
         except Exception:
             meta_state = {}
@@ -333,32 +393,67 @@ class StrategyRunner:
                 effective_loadout.update({k: v for k, v in loadout.items() if v is not None})
         if effective_loadout:
             # Never allow strategy code to self-enable sandbox mode; only explicit CLI/caller sandbox_loadout is trusted.
+            requested_hero = effective_loadout.get("hero")
+            hero_requested = requested_hero not in (None, "", "none", "null")
             res = self.bridge.set_loadout(
                 upgrades=effective_loadout.get("upgrades"),
-                hero=effective_loadout.get("hero"),
+                hero=requested_hero,
                 sandbox=bool(sandbox_loadout),
                 slot_idx=slot_idx,
                 stage_level=stage_lvl_arg,
                 stars_per_level=stars_per_level,
+                level_mode=level_mode,
             )
+            hero_locked_attempt = False
+            if not res.get("ok") and hero_requested and level_mode in (2, 3):
+                # Heroic / Iron may lock the hero slot (KR1: locked_hero=True). A
+                # strategy asking for a hero must not crash the run in those modes:
+                # retry without the hero override, keep the rest of the loadout,
+                # and let the report label it hero=LOCKED(mode).
+                fallback_res = self.bridge.set_loadout(
+                    upgrades=effective_loadout.get("upgrades"),
+                    hero=None,
+                    sandbox=bool(sandbox_loadout),
+                    slot_idx=slot_idx,
+                    stage_level=stage_lvl_arg,
+                    stars_per_level=stars_per_level,
+                    level_mode=level_mode,
+                )
+                if fallback_res.get("ok"):
+                    res = fallback_res
+                    hero_locked_attempt = True
+                else:
+                    raise ValueError(
+                        f"set_loadout failed [{res.get('code', 'ERROR')}]: {res.get('message', '')} "
+                        f"(hero fallback also failed: {fallback_res.get('code', 'ERROR')} "
+                        f"{fallback_res.get('message', '')})"
+                    )
             if not res.get("ok"):
                 raise ValueError(
                     f"set_loadout failed [{res.get('code', 'ERROR')}]: {res.get('message', '')}"
                 )
             loadout_applied = {
                 "upgrades": res.get("upgrades"),
-                "hero": res.get("hero"),
+                "hero": requested_hero if hero_locked_attempt else res.get("hero"),
+                "hero_locked_attempt": hero_locked_attempt,
                 "sandbox": bool(res.get("sandbox", False)),
                 "budget_mode": res.get("budget_mode", "slot"),
                 "stars_cost": res.get("stars_cost"),
                 "available_stars": res.get("available_stars"),
                 "unlocked_level": res.get("unlocked_level"),
+                "level_mode": res.get("level_mode", level_mode),
             }
             # Changing loadout requires a fresh start_level so sys.level:init re-patches templates
             restart_if_same_level = False
         else:
             try:
-                self.bridge.set_loadout(clear=True, slot_idx=slot_idx)
+                self.bridge.set_loadout(
+                    clear=True,
+                    slot_idx=slot_idx,
+                    stage_level=stage_lvl_arg,
+                    stars_per_level=stars_per_level,
+                    level_mode=level_mode,
+                )
             except Exception:
                 pass
 
@@ -424,6 +519,28 @@ class StrategyRunner:
         wave_actions: dict[int, list[str]] = {}
         wave_fr_casts: dict[int, int] = {}
         wave_power_casts: dict[int, dict[str, int]] = {}
+
+        # 30s time-slice telemetry for single-wave modes (Iron etc.)
+        slice_buckets: dict[int, dict[str, Any]] = {}
+        time_slice_snapshots: list[dict[str, Any]] = []
+        slice_seconds = 30.0
+
+        def _slice_bucket(ts: float) -> dict[str, Any]:
+            idx = max(0, int(float(ts) // slice_seconds))
+            bucket = slice_buckets.get(idx)
+            if bucket is None:
+                bucket = {
+                    "start_s": idx * slice_seconds,
+                    "end_s": (idx + 1) * slice_seconds,
+                    "end_gold": None,
+                    "end_lives": None,
+                    "build_upgrade_actions": [],
+                    "enemies_seen": {},
+                    "leaks_summary": {},
+                    "lives_lost": 0,
+                }
+                slice_buckets[idx] = bucket
+            return bucket
 
         # Gold idle streak detection (>=120g for >=20s without build/upgrade)
         gold_idle_streaks: list[dict[str, Any]] = []
@@ -513,6 +630,9 @@ class StrategyRunner:
             gold_samples.append(gold)
             if gold > max_idle_gold:
                 max_idle_gold = gold
+            cur_slice = _slice_bucket(tick_ts)
+            cur_slice["end_gold"] = gold
+            cur_slice["end_lives"] = lives
 
             # Track unique enemies spawned per wave + current enemy HP map for Fire Rain eval
             cur_enemy_hp: dict[int, float] = {}
@@ -526,6 +646,8 @@ class StrategyRunner:
                     key_ep = f"P{epath}:{short_name}"
                     w_map = wave_enemies.setdefault(wave, {})
                     w_map[key_ep] = w_map.get(key_ep, 0) + 1
+                    b_enemies = cur_slice["enemies_seen"]
+                    b_enemies[key_ep] = b_enemies.get(key_ep, 0) + 1
 
             # Evaluate pending Fire Rain casts once 3.5s game time has elapsed
             if pending_fr:
@@ -653,6 +775,9 @@ class StrategyRunner:
                 )
                 wl = wave_leaks.setdefault(wave, {})
                 wl[key_str] = wl.get(key_str, 0) + lost_now
+                b_leaks = _slice_bucket(tick_ts)
+                b_leaks["leaks_summary"][key_str] = b_leaks["leaks_summary"].get(key_str, 0) + lost_now
+                b_leaks["lives_lost"] = int(b_leaks["lives_lost"]) + lost_now
 
             last_lives = lives
             last_high_threats = snapshot.get("high_threats", [])
@@ -734,6 +859,7 @@ class StrategyRunner:
                             f"s{args_e.get('slot_id')}->{args_e.get('tower_type') or args_e.get('target') or 'up'}"
                         )
                         wave_actions.setdefault(wave, []).append(label)
+                        _slice_bucket(tick_ts)["build_upgrade_actions"].append(label)
                     elif act_n in ("cast_fire_rain", "cast_offensive_power", "cast_hero_spell"):
                         cast_pid = str(
                             args_e.get("power_id")
@@ -786,6 +912,37 @@ class StrategyRunner:
                 ws["fire_rain_casts"] = wave_fr_casts[w_idx]
             if w_idx in wave_power_casts:
                 ws["power_casts"] = wave_power_casts[w_idx]
+
+        # Finalize contiguous 30s slices; only exposed for single-wave (Iron) runs.
+        if int(final_macro.get("wave_total", 0) or 0) == 1 and slice_buckets:
+            max_idx = max(slice_buckets.keys())
+            prev_gold = 0
+            prev_lives: int | None = None
+            for idx in range(0, max_idx + 1):
+                b = slice_buckets.get(idx)
+                if b is None:
+                    b = {
+                        "start_s": idx * slice_seconds,
+                        "end_s": (idx + 1) * slice_seconds,
+                        "end_gold": prev_gold,
+                        "end_lives": prev_lives,
+                        "build_upgrade_actions": [],
+                        "enemies_seen": {},
+                        "leaks_summary": {},
+                        "lives_lost": 0,
+                    }
+                if b.get("end_gold") is None:
+                    b["end_gold"] = prev_gold
+                if b.get("end_lives") is None:
+                    b["end_lives"] = prev_lives
+                b["start_s"] = round(float(b["start_s"]), 1)
+                b["end_s"] = round(float(b["end_s"]), 1)
+                b["end_gold"] = int(b.get("end_gold") or 0)
+                b["lives_lost"] = int(b.get("lives_lost") or 0)
+                prev_gold = b["end_gold"]
+                if b.get("end_lives") is not None:
+                    prev_lives = int(b["end_lives"])
+                time_slice_snapshots.append(b)
 
         duration_wall = time.monotonic() - wall_start
         self.bridge.set_time_scale(1)
@@ -903,7 +1060,15 @@ class StrategyRunner:
                 "ABORTED"
                 if aborted_reason
                 else (
-                    f"WIN {stars}-STAR ({final_macro.get('lives', 0)}hp)"
+                    (
+                        f"HEROIC CLEARED ({final_macro.get('lives', 0)}hp)"
+                        if level_mode == 2
+                        else (
+                            f"IRON CLEARED ({final_macro.get('lives', 0)}hp)"
+                            if level_mode == 3
+                            else f"WIN {stars}-STAR ({final_macro.get('lives', 0)}hp)"
+                        )
+                    )
                     if victory
                     else f"DEFEAT W{final_macro.get('wave', 0)}/{final_macro.get('wave_total', 0)}"
                 )
@@ -949,6 +1114,10 @@ class StrategyRunner:
             loadout_applied=loadout_applied,
             fire_rain_casts=fire_rain_casts,
             wave_snapshots=wave_snapshots,
+            time_slice_snapshots=time_slice_snapshots,
+            locked_hero=bool(static_summary.get("locked_hero", False)),
+            max_upgrade_level=int(static_summary.get("max_upgrade_level", 5)),
+            locked_towers=list(static_summary.get("locked_towers", [])),
             action_summary={
                 "total": len(api.action_log),
                 "ok": ok_count,

@@ -22,6 +22,23 @@ def _round1(val: float) -> float:
     return round(float(val), 1)
 
 
+_LEVEL_MODE_NAMES: dict[int, str] = {
+    1: "Campaign",
+    2: "Heroic",
+    3: "Iron",
+    4: "Endless",
+}
+
+
+def level_mode_name(level_mode: int | str | None) -> str:
+    """Human-readable name for a Kingdom Rush level mode (1..4)."""
+    try:
+        mode = int(level_mode) if level_mode is not None else 1
+    except (TypeError, ValueError):
+        mode = 1
+    return _LEVEL_MODE_NAMES.get(mode, f"Mode{mode}")
+
+
 def _inside_ellipse(px: float, py: float, cx: float, cy: float, radius: float, aspect: float) -> bool:
     if radius <= 0:
         return False
@@ -128,6 +145,7 @@ class StaticMapAnalyzer:
         self.rally_range: float = float(raw_map.get("barrack_rally_range", 145.0))
         self.max_upgrade_level: int = int(raw_map.get("max_upgrade_level", 5))
         self.locked_towers: list[str] = [str(x) for x in (raw_map.get("locked_towers") or [])]
+        self.locked_hero: bool = bool(raw_map.get("locked_hero", False))
         self.prebuilt_towers: list[dict[str, Any]] = list(raw_map.get("prebuilt_towers") or [])
         self.upgrades: dict[str, int] = {
             str(k): int(v) for k, v in (raw_map.get("upgrades") or {}).items()
@@ -466,10 +484,12 @@ class StaticMapAnalyzer:
             "level_idx": self.level_idx,
             "level_name": self.level_name,
             "level_mode": self.level_mode,
+            "level_mode_name": level_mode_name(self.level_mode),
             "level_difficulty": self.level_difficulty,
             "barrack_rally_range": self.rally_range,
             "max_upgrade_level": self.max_upgrade_level,
             "locked_towers": self.locked_towers,
+            "locked_hero": self.locked_hero,
             "prebuilt_towers": self.prebuilt_towers,
             "upgrades": self.upgrades,
             "paths": paths_summary,

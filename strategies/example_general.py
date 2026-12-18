@@ -12,6 +12,25 @@ from typing import Any
 from kr_agent import ActionAPI, BaseStrategy
 
 
+_BUILD_LOCK_TEMPLATES: dict[str, tuple[str, ...]] = {
+    "archer": ("tower_build_archer", "tower_archer_1"),
+    "barrack": ("tower_build_barrack", "tower_barrack_1"),
+    "mage": ("tower_build_mage", "tower_mage_1"),
+    "artillery": (
+        "tower_build_engineer",
+        "tower_build_artillery",
+        "tower_build_rock_thrower",
+        "tower_engineer_1",
+    ),
+}
+
+
+def _build_type_locked(static_map: dict[str, Any], tower_type: str) -> bool:
+    """True when the level forbids building this tower family (e.g. Iron locks)."""
+    locked = {str(x) for x in (static_map.get("locked_towers") or [])}
+    return any(t in locked for t in _BUILD_LOCK_TEMPLATES.get(tower_type, ()))
+
+
 class ExampleGeneralStrategy(BaseStrategy):
     def __init__(self) -> None:
         self.priority_slots: list[str] = []
@@ -39,6 +58,10 @@ class ExampleGeneralStrategy(BaseStrategy):
         for idx, (ttype, cost) in enumerate(opening):
             if idx >= len(self.priority_slots):
                 break
+            # Respect mode restrictions (e.g. Iron locks archer/mage builds):
+            # never keep retrying a forbidden tower while waiting for gold.
+            if _build_type_locked(static_map, ttype):
+                continue
             sid = self.priority_slots[idx]
             if sid in empty:
                 if gold >= cost:

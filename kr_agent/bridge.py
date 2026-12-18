@@ -220,11 +220,14 @@ class KRBridge:
         slot_idx: int = 1,
         stage_level: int | None = None,
         stars_per_level: int = 3,
+        level_mode: int | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"slot_idx": int(slot_idx)}
         if stage_level is not None:
             payload["stage_level"] = int(stage_level)
             payload["stars_per_level"] = int(stars_per_level)
+        if level_mode is not None:
+            payload["level_mode"] = int(level_mode)
         return self.call("get_meta_state", payload)
 
     def set_loadout(
@@ -236,11 +239,14 @@ class KRBridge:
         slot_idx: int = 1,
         stage_level: int | None = None,
         stars_per_level: int = 3,
+        level_mode: int | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"slot_idx": int(slot_idx), "sandbox": bool(sandbox)}
         if stage_level is not None:
             payload["stage_level"] = int(stage_level)
             payload["stars_per_level"] = int(stars_per_level)
+        if level_mode is not None:
+            payload["level_mode"] = int(level_mode)
         if clear:
             payload["clear"] = True
         else:

@@ -35,6 +35,7 @@ from kr_agent import (
     StrategyRunner,
     get_catalog,
     launch_game,
+    level_mode_name,
     render_map_png,
     render_map_reading_guide,
 )
@@ -89,9 +90,9 @@ def parse_levels(level_arg: int | None, levels_arg: str | None) -> list[int]:
     return [1]
 
 
-def load_baseline_reports(out_root: Path, prefix: str) -> dict[int, dict]:
-    """Load report.json files matching a previous run timestamp prefix (e.g. 20261218_125424)."""
-    result: dict[int, dict] = {}
+def load_baseline_reports(out_root: Path, prefix: str) -> dict[tuple[int, int], dict]:
+    """Load report.json files matching a timestamp prefix, keyed by (level_idx, level_mode)."""
+    result: dict[tuple[int, int], dict] = {}
     if not out_root.is_dir():
         return result
     for d in sorted(out_root.iterdir()):
@@ -101,7 +102,8 @@ def load_baseline_reports(out_root: Path, prefix: str) -> dict[int, dict]:
                 try:
                     data = json.loads(rfile.read_text(encoding="utf-8"))
                     lvl = int(data["level_idx"])
-                    result[lvl] = data
+                    mode = int(data.get("level_mode", 1) or 1)
+                    result[(lvl, mode)] = data
                 except Exception:
                     pass
     return result
@@ -116,23 +118,60 @@ def _score_tuple(d: dict) -> tuple[int, int, int, int]:
     )
 
 
-def render_batch_summary(reports: list, baseline: dict[int, dict] | None = None) -> str:
+_MODE_SHORT = {1: "Camp", 2: "Heroic", 3: "Iron", 4: "Endless"}
+
+
+def _mode_short(mode: Any) -> str:
+    try:
+        m = int(mode)
+    except (TypeError, ValueError):
+        m = 1
+    return _MODE_SHORT.get(m, level_mode_name(m))
+
+
+def _mode_result_tag(d: dict) -> str:
+    """Mode-aware Result column label (Campaign keeps the legacy wording)."""
+    if d.get("aborted_reason"):
+        return "ABORTED"
+    mode = int(d.get("level_mode", 1) or 1)
+    if mode == 2:
+        return "HEROIC WIN" if d.get("victory") else "HEROIC LOSS"
+    if mode == 3:
+        return "IRON WIN" if d.get("victory") else "IRON LOSS"
+    return "VICTORY" if d.get("victory") else "DEFEAT"
+
+
+def _baseline_tag(d: dict) -> str:
+    """Mode-aware baseline comparison tag (never just a star count for Heroic/Iron)."""
+    mode = int(d.get("level_mode", 1) or 1)
+    if d.get("victory"):
+        if mode == 2:
+            return f"HEROIC WIN {d.get('lives_left', 0)}hp"
+        if mode == 3:
+            return f"IRON WIN {d.get('lives_left', 0)}hp"
+        return f"WIN {d.get('stars', 0)}★/{d.get('lives_left', 0)}hp"
+    label = {2: "HEROIC LOSS ", 3: "IRON LOSS "}.get(mode, "LOSS ")
+    return f"{label}W{d.get('waves_reached', 0)}/{d.get('wave_total', 0)}"
+
+
+def render_batch_summary(reports: list, baseline: dict[Any, dict] | None = None) -> str:
     lines = ["### Batch Summary"]
     pt_ids = {pid for r in reports for pid in (r.power_telemetry or {}).keys()}
     offense_id = "fire_rain" if ("fire_rain" in pt_ids or "lightning" not in pt_ids) else "lightning"
     offense_col = "FireRain" if offense_id == "fire_rain" else "Lightning"
     if baseline:
         lines.append(
-            f"| Level | Result | Stars | Lives | Wave | GameTime | AvgGold | {offense_col} | Leaks | vs Baseline |"
+            f"| Level | Mode | Result | Stars | Lives | Wave | GameTime | AvgGold | {offense_col} | Leaks | vs Baseline |"
         )
-        lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |")
+        lines.append("| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |")
     else:
-        lines.append(f"| Level | Result | Stars | Lives | Wave | GameTime | AvgGold | {offense_col} | Leaks |")
-        lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+        lines.append(f"| Level | Mode | Result | Stars | Lives | Wave | GameTime | AvgGold | {offense_col} | Leaks |")
+        lines.append("| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
 
     for r in reports:
         d = r.to_dict()
-        res_str = "ABORTED" if d.get("aborted_reason") else ("VICTORY" if d["victory"] else "DEFEAT")
+        mode_num = int(d.get("level_mode", 1) or 1)
+        res_str = _mode_result_tag(d)
         off_stats = d.get("power_telemetry", {}).get(offense_id, {})
         fr_casts = off_stats.get("casts", 0)
         fr_idle = off_stats.get("idle_ready_pct", 0)
@@ -144,21 +183,21 @@ def render_batch_summary(reports: list, baseline: dict[int, dict] | None = None)
         ]
         gt_str = f"{d['duration_game_s']:.0f}s" + (f" [STALL:{','.join(stalled)}]" if stalled else "")
         row = (
-            f"| L{d['level_idx']:02d} | {res_str} | {d['stars']} | {d['lives_left']} | "
+            f"| L{d['level_idx']:02d} | {_mode_short(mode_num)} | {res_str} | {d['stars']} | {d['lives_left']} | "
             f"{d['waves_reached']}/{d['wave_total']} | {gt_str} | {d['avg_gold']:.0f}g | "
             f"{fr_casts} ({fr_idle}% idle) | {leaks_cnt} |"
         )
         if baseline:
-            prev = baseline.get(d["level_idx"])
+            prev = baseline.get((int(d["level_idx"]), mode_num))
+            if prev is None:
+                legacy = baseline.get(d["level_idx"])
+                if legacy is not None and int(legacy.get("level_mode", 1) or 1) == mode_num:
+                    prev = legacy
             if prev is None:
                 diff_str = "N/A"
             else:
                 cur_s, prev_s = _score_tuple(d), _score_tuple(prev)
-                prev_tag = (
-                    f"WIN {prev.get('stars',0)}★/{prev.get('lives_left',0)}hp"
-                    if prev.get("victory")
-                    else f"LOSS W{prev.get('waves_reached',0)}/{prev.get('wave_total',0)}"
-                )
+                prev_tag = _baseline_tag(prev)
                 if cur_s > prev_s:
                     diff_str = f"IMPROVED (was {prev_tag})"
                 elif cur_s < prev_s:
@@ -274,6 +313,7 @@ def main() -> int:
                     slot_idx=args.slot,
                     stage_level=stage_lvl,
                     stars_per_level=args.stars_per_level,
+                    level_mode=args.mode,
                 )
                 print(json.dumps(meta, indent=2, ensure_ascii=False), flush=True)
             elif args.dump_map:
@@ -284,6 +324,7 @@ def main() -> int:
                             slot_idx=args.slot,
                             stage_level=lvl if args.stage_budget else None,
                             stars_per_level=args.stars_per_level,
+                            level_mode=args.mode,
                         )
                     except Exception:
                         meta = {}
@@ -308,6 +349,11 @@ def main() -> int:
                         summary["meta_state"] = {
                             "slot_idx": meta.get("slot_idx", args.slot),
                             "total_stars": meta.get("total_stars", 0),
+                            "budget_stars": meta.get("total_stars", 0),
+                            "level_mode": meta.get("level_mode", args.mode),
+                            "level_mode_name": level_mode_name(
+                                meta.get("level_mode", args.mode)
+                            ),
                             "unlocked_level": meta.get("unlocked_level", 0),
                             "unlocked_heroes": meta.get("unlocked_heroes", []),
                         }
@@ -329,42 +375,38 @@ def main() -> int:
                     map_file.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
                     up = summary.get("upgrades", {})
                     up_tot = sum(int(v) for v in up.values()) if up else 0
+                    mode_name = level_mode_name(args.mode)
                     meta_tag = ""
                     if meta:
-                        if args.game == "kr1":
-                            meta_tag = (
-                                f", slot_stars={meta.get('total_stars', 0)}, "
-                                f"unlocked_lv={meta.get('unlocked_level', 0)}, "
-                                f"unlocked_heroes={meta.get('unlocked_heroes', [])}"
-                            )
-                        else:
-                            meta_tag = (
-                                f", slot_stars={meta.get('slot_total_stars', meta.get('total_stars', 0))}, "
-                                f"budget_stars={meta.get('total_stars', 0)}, "
-                                f"budget_mode={meta.get('budget_mode', 'slot')}, "
-                                f"unlocked_lv={meta.get('unlocked_level', 0)}, "
-                                f"unlocked_heroes={meta.get('unlocked_heroes', [])}, "
-                                f"selected_hero={meta.get('selected_hero')}, "
-                                f"spent_stars={meta.get('spent_stars', 0)}"
-                            )
+                        meta_tag = (
+                            f", slot_stars={meta.get('slot_total_stars', meta.get('total_stars', 0))}, "
+                            f"budget_stars={meta.get('total_stars', 0)}, "
+                            f"budget_mode={meta.get('budget_mode', 'slot')}, "
+                            f"unlocked_lv={meta.get('unlocked_level', 0)}, "
+                            f"unlocked_heroes={meta.get('unlocked_heroes', [])}, "
+                            f"selected_hero={meta.get('selected_hero')}, "
+                            f"spent_stars={meta.get('spent_stars', 0)}"
+                        )
                     print(
-                        f"=== Level {lvl} ({summary['level_name']}) | gold={summary['initial_gold']}g, "
+                        f"=== Level {lvl} ({summary['level_name']}) | mode={mode_name} (mode={args.mode}), "
+                        f"diff={args.diff} | gold={summary['initial_gold']}g, "
                         f"lives={summary['initial_lives']}, waves={summary['wave_total']}, "
                         f"powers={summary['powers']}, hero={summary['has_hero']}, "
                         f"upgrades={up}(total={up_tot}){meta_tag} ===",
                         flush=True,
                     )
-                    if args.game != "kr1":
-                        pb_brief = [
-                            f"s{pb.get('slot_id')}={pb.get('template_name')}(L{pb.get('level', 1)})"
-                            for pb in summary.get("prebuilt_towers", [])
-                        ]
-                        print(
-                            f"game={args.game}, max_upgrade_level={summary.get('max_upgrade_level')}, "
-                            f"locked_towers={summary.get('locked_towers', [])}, "
-                            f"prebuilt_towers={pb_brief}",
-                            flush=True,
-                        )
+                    pb_brief = [
+                        f"s{pb.get('slot_id')}={pb.get('template_name')}(L{pb.get('level', 1)})"
+                        for pb in summary.get("prebuilt_towers", [])
+                    ]
+                    print(
+                        f"game={args.game}, mode={mode_name}, "
+                        f"max_upgrade_level={summary.get('max_upgrade_level')}, "
+                        f"locked_hero={summary.get('locked_hero')}, "
+                        f"locked_towers={summary.get('locked_towers', [])}, "
+                        f"prebuilt_towers={pb_brief}",
+                        flush=True,
+                    )
                     print("\n--- Visual Map & Reading Guide ---", flush=True)
                     print(render_map_reading_guide(summary, png_file), flush=True)
                     print(f"Full JSON saved to: {map_file}\n", flush=True)
@@ -384,7 +426,10 @@ def main() -> int:
                 for lvl in levels:
                     strategy = load_strategy(strategy_path)
                     run_tag = "" if args.game == "kr1" else f"{args.game}_"
-                    run_dir = out_root / f"{ts}_{run_tag}L{lvl:02d}_{strategy_path.stem}"
+                    if args.mode == 1:
+                        run_dir = out_root / f"{ts}_{run_tag}L{lvl:02d}_{strategy_path.stem}"
+                    else:
+                        run_dir = out_root / f"{ts}_{run_tag}L{lvl:02d}_m{args.mode}_{strategy_path.stem}"
                     run_dir.mkdir(parents=True, exist_ok=True)
                     report = runner.run_level(
                         strategy,

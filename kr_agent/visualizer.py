@@ -21,6 +21,7 @@ from typing import Any
 from PIL import Image, ImageDraw, ImageFont
 
 from .catalog.base import tower_family
+from .observation import level_mode_name
 
 # High-contrast dark tactical theme
 BG_COLOR = (22, 26, 35, 255)
@@ -609,10 +610,20 @@ def _render_tactical_png(
     # 6. Top title bar
     draw.rectangle([0, 0, width, top_bar], fill=PANEL_COLOR)
     mode_tag = "POST-MORTEM BATTLE OVERLAY" if towers_by_slot is not None else "STATIC MAP TOPOLOGY"
-    title = f"Level {summary['level_idx']}: {summary['level_name']}  |  {mode_tag}"
+    mode_label = summary.get("level_mode_name") or level_mode_name(summary.get("level_mode", 1))
+    title = (
+        f"L{int(summary.get('level_idx', 0)):02d} {mode_label}: {summary.get('level_name', '')}"
+        f"  |  {mode_tag}"
+    )
     if title_extra:
         title += f"  |  {title_extra}"
-    draw.text((16, 9), title, font=font_title, fill=(248, 250, 252, 255))
+    title_font = font_title
+    for size in (16, 13, 11):
+        title_font = _load_font(size, bold=True)
+        tb = draw.textbbox((0, 0), title, font=title_font)
+        if tb[2] - tb[0] <= width - 32:
+            break
+    draw.text((16, 9), title, font=title_font, fill=(248, 250, 252, 255))
 
     # 7. Bottom legend bar
     draw.rectangle([0, height - bottom_bar, width, height], fill=PANEL_COLOR)
@@ -693,17 +704,38 @@ def render_map_reading_guide(summary: dict[str, Any], image_path: str | Path) ->
         f"s{k['slot_id']}(score={k['score']},paths={k['paths_covered']})"
         for k in summary.get("top_kill_zone_slots", [])
     )
+    level_mode = summary.get("level_mode", 1)
+    try:
+        level_mode = int(level_mode)
+    except (TypeError, ValueError):
+        level_mode = 1
+    mode_name = summary.get("level_mode_name") or level_mode_name(level_mode)
+    locked_hero = bool(summary.get("locked_hero", False))
+    locked_towers = summary.get("locked_towers") or []
+    prebuilt = summary.get("prebuilt_towers") or []
+    max_up_lv = summary.get("max_upgrade_level", 5)
+    pb_brief = ", ".join(
+        f"s{pb.get('slot_id')}={pb.get('template_name')}(L{pb.get('level', 1)})"
+        for pb in prebuilt
+    ) or "[]"
     lines = [
         f"Map Image: {image_path}",
+        f"*** MODE & RULES: {mode_name} (mode={level_mode}) | initial_lives={summary.get('initial_lives', '?')} | "
+        f"wave_total={summary.get('wave_total', '?')} | max_upgrade_level={max_up_lv} | "
+        f"locked_hero={locked_hero} ***",
+    ]
+    if locked_towers or prebuilt or level_mode != 1:
+        lines.append(f"  - locked_towers: {locked_towers}")
+        lines.append(f"  - prebuilt_towers: {pb_brief}")
+    lines.extend([
         "How to read this PNG:",
         f"  - Roads: {color_map}; solid triangles show enemy travel direction (S# -> EXIT).",
         "  - Purple road glow = shared/merged road where multiple paths overlap.",
         "  - White dots on roads mark 25% / 50% / 75% progress_pct (matches API progress_pct).",
         "  - Circles = build slots (`sXX`); Gold ring (`sXX*`) = Top 3 Kill Zones.",
         f"  - Note: Barrack rally radius is {summary.get('barrack_rally_range', 145):.0f}px (use `coverage_rally` in JSON to avoid OUT_OF_RANGE).",
-        f"  - Level Limits: max_upgrade_level={summary.get('max_upgrade_level', 5)}, locked_towers={summary.get('locked_towers', [])}",
-    ]
-    prebuilt = summary.get("prebuilt_towers") or []
+        f"  - Level Limits: max_upgrade_level={max_up_lv}, locked_towers={locked_towers}, locked_hero={locked_hero}",
+    ])
     if prebuilt:
         pb_parts = []
         for pb in prebuilt:

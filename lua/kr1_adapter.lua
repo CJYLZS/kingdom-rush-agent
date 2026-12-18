@@ -386,12 +386,21 @@ local function register(bridge)
 		local slot_unlocked_level = (slot.levels and #slot.levels) or 0
 		local stage_level = tonumber(args and args.stage_level)
 		local stars_per_level = tonumber(args and args.stars_per_level) or 3
+		local raw_level_mode = tonumber(args and args.level_mode)
+		local level_mode = raw_level_mode and math.floor(raw_level_mode) or 1
+		local has_level_mode = raw_level_mode ~= nil
 		local budget_mode = "slot"
 		local total_stars = slot_total_stars
 		local unlocked_level = slot_unlocked_level
 		if stage_level and stage_level >= 1 then
 			budget_mode = "stage_budget"
-			total_stars = math.max(slot_total_stars, math.max(0, math.floor(stage_level) - 1) * math.max(0, math.floor(stars_per_level)))
+			local star_levels = math.floor(stage_level) - 1
+			if level_mode == 2 or level_mode == 3 then
+				-- Heroic / Iron require clearing the campaign level with 3 stars first:
+				-- the compliant budget therefore includes this level's campaign stars.
+				star_levels = math.floor(stage_level)
+			end
+			total_stars = math.max(slot_total_stars, math.max(0, star_levels) * math.max(0, math.floor(stars_per_level)))
 			unlocked_level = math.max(slot_unlocked_level, math.floor(stage_level))
 		end
 		local upgrades_out = {}
@@ -420,6 +429,7 @@ local function register(bridge)
 			slot_idx = slot_idx,
 			budget_mode = budget_mode,
 			stage_level = stage_level,
+			level_mode = has_level_mode and level_mode or nil,
 			unlocked_level = unlocked_level,
 			total_stars = total_stars,
 			slot_unlocked_level = slot_unlocked_level,
@@ -430,11 +440,13 @@ local function register(bridge)
 			unlocked_heroes = unlocked_heroes,
 			all_heroes = all_heroes,
 			hero_unlock_levels = unlock_map,
+			saves_suppressed = save_suppressed,
 			active_override = loadout_override and {
 				upgrades = loadout_override.upgrades,
 				hero = loadout_override.has_hero_override and (loadout_override.hero or "none") or nil,
 				sandbox = loadout_override.sandbox == true,
 				budget_mode = loadout_override.budget_mode,
+				level_mode = loadout_override.level_mode,
 			} or nil,
 		}
 	end
@@ -442,7 +454,12 @@ local function register(bridge)
 	bridge.handlers.set_loadout = function(args)
 		if args and args.clear then
 			loadout_override = nil
-			return { ok = true, code = "OK", message = "loadout override cleared" }
+			local clear_res = { ok = true, code = "OK", message = "loadout override cleared" }
+			local clear_mode = tonumber(args.level_mode)
+			if clear_mode ~= nil then
+				clear_res.level_mode = math.floor(clear_mode)
+			end
+			return clear_res
 		end
 		if not storage then
 			return { ok = false, code = "UNAVAILABLE", message = "storage module unavailable" }
@@ -463,12 +480,20 @@ local function register(bridge)
 		local slot_unlocked_level = (slot.levels and #slot.levels) or 0
 		local stage_level = tonumber(args and args.stage_level)
 		local stars_per_level = tonumber(args and args.stars_per_level) or 3
+		local raw_level_mode = tonumber(args and args.level_mode)
+		local level_mode = raw_level_mode and math.floor(raw_level_mode) or 1
+		local has_level_mode = raw_level_mode ~= nil
 		local budget_mode = sandbox and "sandbox" or "slot"
 		local total_stars = slot_total_stars
 		local unlocked_level = slot_unlocked_level
 		if (not sandbox) and stage_level and stage_level >= 1 then
 			budget_mode = "stage_budget"
-			total_stars = math.max(slot_total_stars, math.max(0, math.floor(stage_level) - 1) * math.max(0, math.floor(stars_per_level)))
+			local star_levels = math.floor(stage_level) - 1
+			if level_mode == 2 or level_mode == 3 then
+				-- Heroic / Iron require clearing the campaign level with 3 stars first.
+				star_levels = math.floor(stage_level)
+			end
+			total_stars = math.max(slot_total_stars, math.max(0, star_levels) * math.max(0, math.floor(stars_per_level)))
 			unlocked_level = math.max(slot_unlocked_level, math.floor(stage_level))
 		end
 
@@ -548,6 +573,9 @@ local function register(bridge)
 			hero = parsed_hero,
 			sandbox = sandbox,
 			budget_mode = budget_mode,
+			stage_level = stage_level,
+			stars_per_level = stars_per_level,
+			level_mode = level_mode,
 		}
 		return {
 			ok = true,
@@ -557,10 +585,12 @@ local function register(bridge)
 			hero = has_hero_override and (parsed_hero or "none") or nil,
 			sandbox = sandbox,
 			budget_mode = budget_mode,
+			level_mode = has_level_mode and level_mode or nil,
 			stage_level = stage_level,
 			stars_cost = parsed_upgrades and calc_upgrade_stars(parsed_upgrades) or nil,
 			available_stars = total_stars,
 			unlocked_level = unlocked_level,
+			saves_suppressed = save_suppressed,
 		}
 	end
 
@@ -674,6 +704,7 @@ local function register(bridge)
 			barrack_rally_range = rally_range,
 			max_upgrade_level = max_up_lv,
 			locked_towers = locked_out,
+			locked_hero = (st.level and st.level.locked_hero == true) or false,
 			upgrades = upgrades_out,
 			prebuilt_towers = prebuilt_out,
 			paths = paths_out,

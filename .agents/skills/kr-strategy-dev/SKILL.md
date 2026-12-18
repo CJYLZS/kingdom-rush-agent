@@ -41,9 +41,15 @@ When assigned a level (e.g. Level `N`, `--game kr1` or `--game kr3`, default `--
 4. **Diagnose `RunReport` + `battle_overlay.png`**, patch `strategies/levelNN.py`, and re-run with `--compare <prev_timestamp>`.
 
 ### Loadout Modes (Strictly No Cheating)
-- **Direct level jump (`--stage-budget`, recommended)**: Memory-only compliant progression (`unlocked_level=N`, `total_stars=(N-1)*3`, override stars per level with `--stars-per-level`).
+- **Direct level jump (`--stage-budget`, recommended)**: Memory-only compliant progression (`unlocked_level=N`, Campaign `--mode 1`: `total_stars=(N-1)*3`; Heroic/Iron `--mode 2|3`: `total_stars=N*3` since challenge modes unlock after 3★ Campaign clear; override stars per level with `--stars-per-level`).
 - **Real save slot (default, no flag)**: Strictly limited to the save file's actual `total_stars` and `unlocked_level`.
 - **Sandbox (`--sandbox-loadout`)**: Human/CLI-only experiment mode. **Do NOT use unless the user explicitly asks for it.**
+
+### Game Modes (`--mode 1|2|3`: Campaign / Heroic / Iron)
+- **`--mode 1` (Campaign)**: Standard 20-life campaign; target is `VICTORY (3★, 18–20/20 lives)`.
+- **`--mode 2` (Heroic)**: 1 life (zero leak tolerance), 6 intense waves, capped `max_upgrade_level`, and often `locked_hero=True` (KR1). Target is `HEROIC CLEARED (1 life left)`. Run dirs carry `_m2_`.
+- **`--mode 3` (Iron)**: 1 life, 1 continuous mega-wave (`wave_total=1`), restricted `locked_towers` (often banning 2 tower families), capped `max_upgrade_level`, and often `locked_hero=True`. Target is `IRON CLEARED (1 life left)`. Run dirs carry `_m3_`, and `RunReport` automatically switches from `Wave-by-Wave Battle Matrix` to a 30s **`Time-Slice Battle Matrix`** so mid-wave collapses are easy to diagnose.
+- **File naming**: Keep one strategy per level & mode, e.g. `strategies/level05.py` (Campaign), `strategies/level05_heroic.py`, `strategies/level05_iron.py`. Always check `MODE & RULES` in `--dump-map` (`locked_towers`, `locked_hero`, `max_upgrade_level`, `prebuilt_towers`) before coding.
 
 ---
 
@@ -137,9 +143,9 @@ Read the printed Markdown `RunReport` (including `Save Profile`, `Fire Rain Log`
 ## 2. Strategy API Reference
 
 ### A. `static_map` (exported once per level in `on_start` and passed to `step`)
-- `level_idx`, `level_name`, `level_mode`, `level_difficulty`
+- `level_idx`, `level_name`, `level_mode`, `level_mode_name` (`"Campaign"` / `"Heroic"` / `"Iron"`), `level_difficulty`
 - `upgrades`: dict of current save-slot upgrade levels (e.g. `archers`, `barracks`, `engineers`, `mages`, `rain`, `reinforcements`)
-- `has_hero` (`bool`), `barrack_rally_range` (`float`, exact rally radius in px, e.g. `145` in KR1)
+- `has_hero` (`bool`), `locked_hero` (`bool`, true in hero-banned challenge modes), `barrack_rally_range` (`float`, exact rally radius in px, e.g. `145` in KR1)
 - `max_upgrade_level` (`int`, max upgrade tier effective in this level), `locked_towers` (list of locked tower templates)
 - `prebuilt_towers`: list of pre-built/special towers already on slots at Wave 0 (`{ slot_id, template_name, tower_type, level, can_be_sold, upgrade_options }`) — **check this before assuming a slot is empty or follows the standard Lv1->Lv4 tree!**
 - `paths`: list of `{ path_id, active, length_px, start_xy, end_xy, connected_to }`
