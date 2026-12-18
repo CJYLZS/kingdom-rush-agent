@@ -21,7 +21,12 @@ class GameAdapter(Protocol):
     def set_time_scale(self, scale: int) -> dict[str, Any]: ...
 
     # Meta-progression & pre-level loadout endpoints (memory-only override)
-    def get_meta_state(self, slot_idx: int = 1) -> dict[str, Any]: ...
+    def get_meta_state(
+        self,
+        slot_idx: int = 1,
+        stage_level: int | None = None,
+        stars_per_level: int = 3,
+    ) -> dict[str, Any]: ...
     def set_loadout(
         self,
         upgrades: dict[str, int] | None = None,
@@ -29,6 +34,8 @@ class GameAdapter(Protocol):
         sandbox: bool = False,
         clear: bool = False,
         slot_idx: int = 1,
+        stage_level: int | None = None,
+        stars_per_level: int = 3,
     ) -> dict[str, Any]: ...
 
     # Raw observation endpoints (game-engine coordinates & entity tables)

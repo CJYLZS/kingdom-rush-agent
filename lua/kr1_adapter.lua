@@ -351,12 +351,23 @@ local function register(bridge)
 		if not slot then
 			error("save slot not found: " .. tostring(slot_idx))
 		end
-		local total_stars = 0
+		local slot_total_stars = 0
 		if storage.get_slot_progress then
 			local ok_p, st_val = pcall(function() return storage:get_slot_progress(slot) end)
 			if ok_p and type(st_val) == "number" then
-				total_stars = st_val
+				slot_total_stars = st_val
 			end
+		end
+		local slot_unlocked_level = (slot.levels and #slot.levels) or 0
+		local stage_level = tonumber(args and args.stage_level)
+		local stars_per_level = tonumber(args and args.stars_per_level) or 3
+		local budget_mode = "slot"
+		local total_stars = slot_total_stars
+		local unlocked_level = slot_unlocked_level
+		if stage_level and stage_level >= 1 then
+			budget_mode = "stage_budget"
+			total_stars = math.max(slot_total_stars, math.max(0, math.floor(stage_level) - 1) * math.max(0, math.floor(stars_per_level)))
+			unlocked_level = math.max(slot_unlocked_level, math.floor(stage_level))
 		end
 		local upgrades_out = {}
 		if slot.upgrades then
@@ -364,7 +375,6 @@ local function register(bridge)
 				upgrades_out[tostring(k)] = tonumber(v) or 0
 			end
 		end
-		local unlocked_level = (slot.levels and #slot.levels) or 0
 		local unlock_map = get_hero_unlock_levels()
 		local all_heroes = {}
 		local unlocked_heroes = {}
@@ -383,8 +393,12 @@ local function register(bridge)
 		return {
 			game_version = "kr1",
 			slot_idx = slot_idx,
+			budget_mode = budget_mode,
+			stage_level = stage_level,
 			unlocked_level = unlocked_level,
 			total_stars = total_stars,
+			slot_unlocked_level = slot_unlocked_level,
+			slot_total_stars = slot_total_stars,
 			spent_stars = calc_upgrade_stars(upgrades_out),
 			upgrades = upgrades_out,
 			selected_hero = slot.heroes and slot.heroes.selected or nil,
@@ -395,6 +409,7 @@ local function register(bridge)
 				upgrades = loadout_override.upgrades,
 				hero = loadout_override.has_hero_override and (loadout_override.hero or "none") or nil,
 				sandbox = loadout_override.sandbox == true,
+				budget_mode = loadout_override.budget_mode,
 			} or nil,
 		}
 	end
@@ -413,12 +428,23 @@ local function register(bridge)
 			return { ok = false, code = "NOT_FOUND", message = "save slot not found: " .. tostring(slot_idx) }
 		end
 		local sandbox = (args and args.sandbox == true)
-		local total_stars = 0
+		local slot_total_stars = 0
 		if storage.get_slot_progress then
 			local ok_p, st_val = pcall(function() return storage:get_slot_progress(slot) end)
 			if ok_p and type(st_val) == "number" then
-				total_stars = st_val
+				slot_total_stars = st_val
 			end
+		end
+		local slot_unlocked_level = (slot.levels and #slot.levels) or 0
+		local stage_level = tonumber(args and args.stage_level)
+		local stars_per_level = tonumber(args and args.stars_per_level) or 3
+		local budget_mode = sandbox and "sandbox" or "slot"
+		local total_stars = slot_total_stars
+		local unlocked_level = slot_unlocked_level
+		if (not sandbox) and stage_level and stage_level >= 1 then
+			budget_mode = "stage_budget"
+			total_stars = math.max(slot_total_stars, math.max(0, math.floor(stage_level) - 1) * math.max(0, math.floor(stars_per_level)))
+			unlocked_level = math.max(slot_unlocked_level, math.floor(stage_level))
 		end
 
 		local req_upgrades = args and args.upgrades
@@ -448,16 +474,19 @@ local function register(bridge)
 				return {
 					ok = false,
 					code = "INSUFFICIENT_STARS",
-					message = string.format("requested upgrades cost %d stars, but slot %d only has %d stars (pass sandbox=true to override)", cost, slot_idx, total_stars),
+					message = string.format(
+						"requested upgrades cost %d stars, but budget (%s) only allows %d stars",
+						cost, budget_mode, total_stars
+					),
 					required_stars = cost,
 					available_stars = total_stars,
+					budget_mode = budget_mode,
 				}
 			end
 		end
 
 		local has_hero_override = false
 		local parsed_hero = nil
-		local unlocked_level = (slot.levels and #slot.levels) or 0
 		if args and args.hero ~= nil then
 			has_hero_override = true
 			local h_req = tostring(args.hero)
@@ -475,11 +504,12 @@ local function register(bridge)
 						ok = false,
 						code = "HERO_LOCKED",
 						message = string.format(
-							"hero %s requires unlocked level %d, but slot %d is at level %d (pass --sandbox-loadout to override)",
-							h_req, req_lv, slot_idx, unlocked_level
+							"hero %s requires unlocked level %d, but budget (%s) is at level %d",
+							h_req, req_lv, budget_mode, unlocked_level
 						),
 						required_level = req_lv,
 						unlocked_level = unlocked_level,
+						budget_mode = budget_mode,
 					}
 				end
 				parsed_hero = h_req
@@ -492,6 +522,7 @@ local function register(bridge)
 			has_hero_override = has_hero_override,
 			hero = parsed_hero,
 			sandbox = sandbox,
+			budget_mode = budget_mode,
 		}
 		return {
 			ok = true,
@@ -500,8 +531,11 @@ local function register(bridge)
 			upgrades = parsed_upgrades,
 			hero = has_hero_override and (parsed_hero or "none") or nil,
 			sandbox = sandbox,
+			budget_mode = budget_mode,
+			stage_level = stage_level,
 			stars_cost = parsed_upgrades and calc_upgrade_stars(parsed_upgrades) or nil,
 			available_stars = total_stars,
+			unlocked_level = unlocked_level,
 		}
 	end
 
@@ -536,24 +570,49 @@ local function register(bridge)
 
 		-- Tower slots (from all entities with tower component)
 		local slots_out = {}
+		local prebuilt_out = {}
 		for _, e in pairs(st.entities) do
 			if e.tower and e.tower.holder_id then
 				local ro = e.tower.range_offset or { x = 0, y = 12 }
 				local drp = e.tower.default_rally_pos
-				table.insert(slots_out, {
+				local is_holder = (e.tower_holder ~= nil)
+				local slot_entry = {
 					slot_id = tostring(e.tower.holder_id),
 					x = e.pos.x,
 					y = e.pos.y,
 					range_offset_x = ro.x or 0,
 					range_offset_y = ro.y or 12,
 					default_rally_pos = drp and { drp.x, drp.y } or nil,
-					blocked = (e.tower_holder and e.tower_holder.blocked == true) or false,
-					unblock_price = (e.tower_holder and e.tower_holder.unblock_price) or 0,
-				})
+					blocked = (is_holder and e.tower_holder.blocked == true) or false,
+					unblock_price = (is_holder and e.tower_holder.unblock_price) or 0,
+				}
+				if not is_holder then
+					local pb = {
+						slot_id = tostring(e.tower.holder_id),
+						template_name = e.template_name,
+						tower_type = e.tower.type,
+						level = e.tower.level or 1,
+						can_be_sold = e.tower.can_be_sold == true,
+						upgrade_options = get_upgrade_options(e, st),
+					}
+					slot_entry.prebuilt = pb
+					table.insert(prebuilt_out, pb)
+				elseif e.tower_holder.blocked == true then
+					slot_entry.blocked_template = e.template_name
+					slot_entry.unblock_options = get_upgrade_options(e, st)
+				end
+				table.insert(slots_out, slot_entry)
 			end
 		end
 
 		table.sort(slots_out, function(a, b)
+			local na, nb = tonumber(a.slot_id), tonumber(b.slot_id)
+			if na and nb then
+				return na < nb
+			end
+			return a.slot_id < b.slot_id
+		end)
+		table.sort(prebuilt_out, function(a, b)
 			local na, nb = tonumber(a.slot_id), tonumber(b.slot_id)
 			if na and nb then
 				return na < nb
@@ -567,6 +626,14 @@ local function register(bridge)
 				upgrades_out[tostring(k)] = tonumber(v) or 0
 			end
 		end
+		local locked_out = {}
+		if st.level and st.level.locked_towers then
+			for _, lt in ipairs(st.level.locked_towers) do
+				table.insert(locked_out, tostring(lt))
+			end
+			table.sort(locked_out)
+		end
+		local max_up_lv = (st.level and st.level.max_upgrade_level) or 5
 		local b1 = E:get_template("tower_barrack_1")
 		local rally_range = (b1 and b1.barrack and b1.barrack.rally_range) or 145
 
@@ -580,7 +647,10 @@ local function register(bridge)
 			ref_h = REF_H or 768,
 			range_aspect = 0.7,
 			barrack_rally_range = rally_range,
+			max_upgrade_level = max_up_lv,
+			locked_towers = locked_out,
 			upgrades = upgrades_out,
+			prebuilt_towers = prebuilt_out,
 			paths = paths_out,
 			slots = slots_out,
 		}

@@ -60,3 +60,12 @@
 - [x] 在前期关卡（第 1–4 关）普通难度跑通「生成 -> 8x 倍速无人值守评测 -> 复盘 -> 迭代通关」全自动闭环（L1/L2 3★、L3 2★、L4 通关）
 - [ ] 持续沉淀**共享战术模块（`strategies/common.py`）+ 一关一策（`strategies/levelXX.py`）**，挑战后续关卡（含飞行怪/Boss/Lv4 特化）与老兵难度（`--diff 3`）
 - [ ] 评估不同通用大模型的策略编写能力、迭代收敛轮次与成本，并验证向其他版本 Kingdom Rush 的低成本适配
+
+## Phase 6：Agent 接入体验与 Skill / 框架易用性优化（DSH 实测痛点）
+- [ ] **降低陌生 Agent 的 API 探索开销（避免翻 `decompiled/` / `lua/` 源码）**：
+  - 实测中 DSH 首次写策略前花费了 40+ 次工具调用去 `grep/read` `upgrades.lua` 与 `kr1_adapter.lua`，说明 Skill 与命令输出的自包含程度还不够高。
+  - 在 `SKILL.md` 中补充可直接套用的 `get_loadout(meta_state)` 完整模板、关卡科技上限说明、`ActionResult` 字段及 `snapshot`/`static_map` 关键示例，并明确提示“无需查阅游戏源码”。
+- [ ] **侦察信息一站式输出（减少多次冷启动与工具往返）**：
+  - 在 `--dump-map --level N` 中直接附带本关 `max_upgrade_level`（科技等级上限）、当前存档 `total_stars` / `unlocked_level` / `unlocked_heroes`，并考虑提供一键侦察参数，避免 Agent 分别多次启动游戏跑 `--dump-map`、`--dump-meta`、`--print-catalog`。
+- [ ] **提升受限沙盒环境下的运行体验**：
+  - 梳理 `run_strategy.py` 启动 Steam 游戏进程与写入 `runs/` 目录的权限边界，减少 `workspace-write` 沙盒下的反复提权/重试开销。

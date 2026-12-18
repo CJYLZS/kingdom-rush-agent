@@ -177,8 +177,17 @@ class KRBridge:
 
     # ---- Meta-Progression & Loadout API (Memory-Only Override) ----
 
-    def get_meta_state(self, slot_idx: int = 1) -> dict[str, Any]:
-        return self.call("get_meta_state", {"slot_idx": int(slot_idx)})
+    def get_meta_state(
+        self,
+        slot_idx: int = 1,
+        stage_level: int | None = None,
+        stars_per_level: int = 3,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"slot_idx": int(slot_idx)}
+        if stage_level is not None:
+            payload["stage_level"] = int(stage_level)
+            payload["stars_per_level"] = int(stars_per_level)
+        return self.call("get_meta_state", payload)
 
     def set_loadout(
         self,
@@ -187,8 +196,13 @@ class KRBridge:
         sandbox: bool = False,
         clear: bool = False,
         slot_idx: int = 1,
+        stage_level: int | None = None,
+        stars_per_level: int = 3,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"slot_idx": int(slot_idx), "sandbox": bool(sandbox)}
+        if stage_level is not None:
+            payload["stage_level"] = int(stage_level)
+            payload["stars_per_level"] = int(stars_per_level)
         if clear:
             payload["clear"] = True
         else:

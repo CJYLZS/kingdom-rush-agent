@@ -700,10 +700,26 @@ def render_map_reading_guide(summary: dict[str, Any], image_path: str | Path) ->
         "  - White dots on roads mark 25% / 50% / 75% progress_pct (matches API progress_pct).",
         "  - Circles = build slots (`sXX`); Gold ring (`sXX*`) = Top 3 Kill Zones.",
         f"  - Note: Barrack rally radius is {summary.get('barrack_rally_range', 145):.0f}px (use `coverage_rally` in JSON to avoid OUT_OF_RANGE).",
+        f"  - Level Limits: max_upgrade_level={summary.get('max_upgrade_level', 5)}, locked_towers={summary.get('locked_towers', [])}",
+    ]
+    prebuilt = summary.get("prebuilt_towers") or []
+    if prebuilt:
+        pb_parts = []
+        for pb in prebuilt:
+            opts = [
+                f"{o.get('result_template', o.get('action_arg'))}({o.get('price', 0)}g)"
+                for o in (pb.get("upgrade_options") or [])
+            ]
+            pb_parts.append(
+                f"s{pb['slot_id']}={pb.get('template_name')}(type={pb.get('tower_type')}, lv={pb.get('level', 1)}, "
+                f"sellable={pb.get('can_be_sold', False)}, upgrades={opts})"
+            )
+        lines.append("  - Pre-built / Special Towers: " + "; ".join(pb_parts))
+    lines.extend([
         "Road Flow & Slot Order (exact ID anchors):",
         summary.get("flow_summary", ""),
         f"Top Kill Zones: {top_kz}",
-    ]
+    ])
     return "\n".join(lines)
 
 

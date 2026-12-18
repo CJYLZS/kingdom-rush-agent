@@ -126,6 +126,9 @@ class StaticMapAnalyzer:
         self.level_difficulty: int = int(raw_map.get("level_difficulty", 2))
         self.range_aspect: float = float(raw_map.get("range_aspect", 0.7))
         self.rally_range: float = float(raw_map.get("barrack_rally_range", 145.0))
+        self.max_upgrade_level: int = int(raw_map.get("max_upgrade_level", 5))
+        self.locked_towers: list[str] = [str(x) for x in (raw_map.get("locked_towers") or [])]
+        self.prebuilt_towers: list[dict[str, Any]] = list(raw_map.get("prebuilt_towers") or [])
         self.upgrades: dict[str, int] = {
             str(k): int(v) for k, v in (raw_map.get("upgrades") or {}).items()
         }
@@ -405,7 +408,7 @@ class StaticMapAnalyzer:
                 rpid, rpct, _ = self.world_to_nearest_progress(float(drp[0]), float(drp[1]))
                 rally_info = {"path_id": rpid, "progress_pct": rpct}
 
-            slots_summary.append({
+            slot_item: dict[str, Any] = {
                 "slot_id": sid,
                 "pos": [_round1(sx), _round1(sy)],
                 "blocked": bool(s.get("blocked", False)),
@@ -417,7 +420,12 @@ class StaticMapAnalyzer:
                 "covered_length_px": _round1(covered_px),
                 "neighbors": neighbors,
                 "default_rally": rally_info,
-            })
+            }
+            if s.get("prebuilt"):
+                slot_item["prebuilt"] = s["prebuilt"]
+            if s.get("blocked_template"):
+                slot_item["blocked_template"] = s["blocked_template"]
+            slots_summary.append(slot_item)
 
         # Compute shared/overlapping segments and tag which slots cover each shared segment
         shared_segments = self.compute_shared_segments()
@@ -460,6 +468,9 @@ class StaticMapAnalyzer:
             "level_mode": self.level_mode,
             "level_difficulty": self.level_difficulty,
             "barrack_rally_range": self.rally_range,
+            "max_upgrade_level": self.max_upgrade_level,
+            "locked_towers": self.locked_towers,
+            "prebuilt_towers": self.prebuilt_towers,
             "upgrades": self.upgrades,
             "paths": paths_summary,
             "shared_segments": shared_segments,

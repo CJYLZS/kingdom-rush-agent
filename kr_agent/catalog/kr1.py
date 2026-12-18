@@ -283,6 +283,10 @@ class KR1Catalog:
                 f"  - `{h.template}` ({h.name}, unlock>=L{h.unlock_level}, {h.role}, {rng}, {fly}, {h.damage_type}): {h.summary}"
             )
         lines.extend([
+            "- **Special Map Towers (level-specific pre-built / blocked slots; CANNOT follow normal Lv1->Lv4 tree)**:",
+            "  - `tower_elf` / Sylvan Elf Hall (e.g. Level 5): Pre-built special tower that trains ranged/melee Sylvan Elves (check its `upgrades` list in `--dump-map` or `snapshot['towers']`; NOT a standard Lv3 archer and cannot upgrade to Ranger/Musketeer!).",
+            "  - `tower_sunray` / Sunray Tower (e.g. Level 9+): Special tower that charges a high-damage laser beam across the map.",
+            "  - `tower_sasquash` / Sasquatch Cave (e.g. Level 8): Blocked special slot that frees a tanky Yeti blocker when unblocked.",
             "- **Player Powers**:",
             "  - `fire_rain`: High-damage AoE meteor strike (long CD ~60-80s). Save for dense clumps or leaks.",
             "  - `reinforcements`: Spawns 2 temporary blockers anywhere on road (short CD ~10s). Use frequently to stall leaks or reinforce chokepoints.",

@@ -32,21 +32,16 @@ Instead, follow a two-layer organization under `strategies/`:
 
 ## 1. Standard Iteration Workflow
 
-### Step 1: Inspect the Level Map PNG, Save Profile & Tower/Hero/Upgrade Catalog
-Before writing `v1`, dump the level's tactical PNG (`runs/map_LXX_mX_dX.png`), structured reading guide, Kill Zones, starting gold, available powers, and current save-slot `upgrades` / `hero` state:
+### Step 1: One-Stop Reconnaissance (`--dump-map` & `--print-catalog`)
+Before writing `v1`, run a single `--dump-map` command to export the level's tactical PNG (`runs/map_LXX_mX_dX.png`), structured reading guide, `max_upgrade_level`, `locked_towers`, **pre-built / special towers** (e.g. `tower_elf` on Level 5), Kill Zones, starting gold, available powers, and save-slot `meta_state` (`total_stars`, `unlocked_level`, `unlocked_heroes`):
 
 ```bash
-python scripts/run_strategy.py --dump-map --level 4 --mode 1 --diff 2
-python scripts/run_strategy.py --dump-meta --slot 1
+python -u scripts/run_strategy.py --dump-map --level 5 --mode 1 --diff 2
+python -u scripts/run_strategy.py --print-catalog
 ```
 
-**Always visually inspect the generated `map_LXX_mX_dX.png` using `read_file`** alongside the printed `Road Flow & Slot Order` guide so you understand road curvature, merges, barrack rally radius (`barrack_rally_range` / `coverage_rally`), and exact `slot_id` positions before writing code. Also note the printed `total_stars`, `upgrades`, and `hero` status (e.g., on a 0-upgrade / 0-hero save, Fire Rain and Reinforcements are significantly weaker than on an upgraded save).
-
-To review tower costs, upgrade star costs/effects, hero roles/anti-air capabilities, and Lv4 specializations:
-
-```bash
-python scripts/run_strategy.py --print-catalog
-```
+- **Do NOT waste time reading `decompiled/` or `lua/` source files!** Everything needed to author a compliant `v1` strategy (tower costs, upgrade star costs, hero unlock levels, `coverage_rally`, `locked_towers`, and `prebuilt_towers`) is already exported by `--dump-map` and `--print-catalog`.
+- **Always visually inspect `map_LXX_mX_dX.png` using `read_file`** (if your environment supports image reading) alongside `Road Flow & Slot Order`, `Level Limits`, and `Pre-built / Special Towers` before writing code.
 
 ### Step 2: Write or Edit a Per-Level Strategy Script
 Create a dedicated file under `strategies/` (e.g. `strategies/level04.py`)
@@ -60,6 +55,17 @@ from strategies.common import TacticalMicro, base_tower_cost, tower_family
 class Level04Strategy(BaseStrategy):
     def __init__(self) -> None:
         self.micro = TacticalMicro()
+
+    def get_loadout(self, meta_state: dict[str, Any]) -> dict[str, Any] | None:
+        """Optional compliant pre-level loadout (must stay within total_stars & unlocked_heroes)."""
+        stars = int(meta_state.get("total_stars", 0))
+        unlocked = set(meta_state.get("unlocked_heroes") or [])
+        loadout: dict[str, Any] = {}
+        if stars >= 3:
+            loadout["upgrades"] = {"rain": 1, "engineers": 1}  # 2* + 1* = 3*
+        if "hero_gerald" in unlocked:
+            loadout["hero"] = "hero_gerald"
+        return loadout or None
 
     def on_start(self, static_map: dict[str, Any]) -> None:
         self.micro.reset()
@@ -77,10 +83,14 @@ Run the strategy at `6x–8x` speed (supports `1..16`), and use `--compare <prev
 
 ```bash
 # Single level (auto-launches game, runs at 8x, prints RunReport, exits cleanly)
-python -u scripts/run_strategy.py strategies/level04.py --level 4 --mode 1 --diff 2 --speed 8
+python -u scripts/run_strategy.py strategies/level05.py --level 5 --mode 1 --diff 2 --speed 8
 
-# Optional in-memory loadout (hero & upgrades; never modifies save files on disk)
-# Compliant mode validates upgrade star cost <= save slot total_stars; add --sandbox-loadout for controlled experiments
+# Direct level jump with compliant stage progression budget (unlocked_level=N, stars=(N-1)*3, memory-only):
+python -u scripts/run_strategy.py --dump-map --level 5 --mode 1 --diff 2 --stage-budget
+python -u scripts/run_strategy.py strategies/level05.py --level 5 --mode 1 --diff 2 --speed 8 --stage-budget
+
+# Optional explicit in-memory loadout (hero & upgrades; never modifies save files on disk)
+# Compliant mode validates stars & hero unlock; add --sandbox-loadout only for controlled experiments
 python -u scripts/run_strategy.py strategies/level04.py --level 4 --speed 8 --hero hero_gerald --upgrades rain=3,reinforcements=2 --sandbox-loadout
 
 # Compare against a previous run batch in runs/
@@ -102,6 +112,8 @@ Read the printed Markdown `RunReport` (including `Save Profile`, `Fire Rain Log`
 - `level_idx`, `level_name`, `level_mode`, `level_difficulty`
 - `upgrades`: dict of current save-slot upgrade levels (e.g. `archers`, `barracks`, `engineers`, `mages`, `rain`, `reinforcements`)
 - `has_hero` (`bool`), `barrack_rally_range` (`float`, exact rally radius in px, e.g. `145` in KR1)
+- `max_upgrade_level` (`int`, max upgrade tier effective in this level), `locked_towers` (list of locked tower templates)
+- `prebuilt_towers`: list of pre-built/special towers already on slots at Wave 0 (`{ slot_id, template_name, tower_type, level, can_be_sold, upgrade_options }`) — **check this before assuming a slot is empty or follows the standard Lv1->Lv4 tree!**
 - `paths`: list of `{ path_id, active, length_px, start_xy, end_xy, connected_to }`
 - `shared_segments`: list of road segments where multiple paths overlap (`type`: `SHARED_START` / `SHARED_MERGE`, `paths`, `slots`)
 - `slots`: list of:
@@ -167,7 +179,7 @@ When a run ends in `DEFEAT`, `ABORTED`, or `< 3 stars`, diagnose **all** of the 
 
 1. **Check `Save Profile` first (`upgrades` & `hero`)**:
    - Confirm the save-slot upgrade levels and hero availability before tuning thresholds. On a 0-upgrade / 0-hero save, Fire Rain and Reinforcements have much lower output, so tower DPS & chokepoint positioning carry more weight.
-2. **`runtime_errors` / `aborted_reason` non-empty**: Fix the Python traceback first. Never tune tactics on a run with script errors.
+2. **`runtime_errors` / `aborted_reason` non-empty**: Fix the Python traceback or fail-fast abort first (e.g., `wave0_stuck_no_start` means `wave0_ready` never became true within 10s idle — check for locked towers/upgrades or special pre-built slots). Never tune tactics on an aborted run.
 3. **`failed_by_code` & `Failed Actions`**:
    - `INSUFFICIENT_GOLD` -> check `u["affordable"]` or tower cost before calling.
    - `OUT_OF_RANGE` / `INVALID_POS` -> keep `set_rally_point` strictly inside the slot's **`coverage_rally`** interval (not `coverage_std`, since `barrack_rally_range` is smaller than standard tower range), and keep road casts within `5.0 ~ 89.5%`.

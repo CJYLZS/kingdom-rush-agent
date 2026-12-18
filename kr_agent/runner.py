@@ -131,7 +131,14 @@ class RunReport:
         )
         override_tag = ""
         if self.loadout_applied:
-            mode_tag = "sandbox" if self.loadout_applied.get("sandbox") else "compliant"
+            bmode = self.loadout_applied.get("budget_mode")
+            if self.loadout_applied.get("sandbox"):
+                mode_tag = "sandbox"
+            elif bmode == "stage_budget":
+                avail = self.loadout_applied.get("available_stars", "?")
+                mode_tag = f"stage_budget(L{self.level_idx},{avail}*)"
+            else:
+                mode_tag = "compliant"
             override_tag = f" [loadout={mode_tag}]"
         lines = [
             f"### Run Result: {status}",
@@ -283,12 +290,19 @@ class StrategyRunner:
         battle_map_path: str | Path | None = None,
         loadout: dict[str, Any] | None = None,
         sandbox_loadout: bool = False,
+        stage_budget: bool = False,
+        stars_per_level: int = 3,
     ) -> RunReport:
         # Resolve optional pre-level loadout (CLI override > strategy.get_loadout > saved slot)
         loadout_applied: dict[str, Any] | None = None
         effective_loadout: dict[str, Any] | None = None
+        stage_lvl_arg = level_idx if stage_budget else None
         try:
-            meta_state = self.bridge.get_meta_state(slot_idx=slot_idx)
+            meta_state = self.bridge.get_meta_state(
+                slot_idx=slot_idx,
+                stage_level=stage_lvl_arg,
+                stars_per_level=stars_per_level,
+            )
         except Exception:
             meta_state = {}
         strat_loadout = None
@@ -310,6 +324,8 @@ class StrategyRunner:
                 hero=effective_loadout.get("hero"),
                 sandbox=bool(sandbox_loadout),
                 slot_idx=slot_idx,
+                stage_level=stage_lvl_arg,
+                stars_per_level=stars_per_level,
             )
             if not res.get("ok"):
                 raise ValueError(
@@ -319,8 +335,10 @@ class StrategyRunner:
                 "upgrades": res.get("upgrades"),
                 "hero": res.get("hero"),
                 "sandbox": bool(res.get("sandbox", False)),
+                "budget_mode": res.get("budget_mode", "slot"),
                 "stars_cost": res.get("stars_cost"),
                 "available_stars": res.get("available_stars"),
+                "unlocked_level": res.get("unlocked_level"),
             }
             # Changing loadout requires a fresh start_level so sys.level:init re-patches templates
             restart_if_same_level = False
@@ -365,6 +383,8 @@ class StrategyRunner:
             runtime_errors.append(traceback.format_exc())
 
         wall_start = time.monotonic()
+        wave0_last_progress_wall = wall_start
+        wave0_last_sig: tuple[int, int, int] | None = None
         leaks: list[dict[str, Any]] = []
         wave_snapshots: list[dict[str, Any]] = []
         last_lives: int | None = None
@@ -644,10 +664,30 @@ class StrategyRunner:
                 break
 
             # Wall-clock safety timeout
-            if time.monotonic() - wall_start >= self.max_wall_seconds:
+            now_wall = time.monotonic()
+            if now_wall - wall_start >= self.max_wall_seconds:
                 aborted_reason = f"timeout_{int(self.max_wall_seconds)}s"
                 runtime_errors.append(f"Runner timed out after {self.max_wall_seconds}s wall time")
                 break
+
+            # Wave 0 fail-fast: abort quickly if strategy never starts Wave 1
+            if wave == 0:
+                ok_actions_so_far = sum(1 for a in api.action_log if a.get("ok"))
+                cur_w0_sig = (gold, len(final_towers), ok_actions_so_far)
+                if cur_w0_sig != wave0_last_sig:
+                    wave0_last_sig = cur_w0_sig
+                    wave0_last_progress_wall = now_wall
+                else:
+                    w0_idle = now_wall - wave0_last_progress_wall
+                    w0_total = now_wall - wall_start
+                    if w0_idle >= 10.0 or w0_total >= 25.0:
+                        aborted_reason = "wave0_stuck_no_start"
+                        runtime_errors.append(
+                            f"Wave 0 fail-fast: stuck at wave=0 for {w0_idle:.1f}s idle / {w0_total:.1f}s total "
+                            f"(gold={gold}g, towers={len(final_towers)}, can_call_next_wave={macro.get('can_call_next_wave')}). "
+                            f"Check wave0_ready condition or locked tower/upgrade target!"
+                        )
+                        break
 
             # Invoke strategy step safely (fail-fast once max_runtime_errors reached)
             prev_log_len = len(api.action_log)

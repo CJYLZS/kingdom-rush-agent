@@ -191,9 +191,20 @@ def main() -> int:
         help="In-memory upgrade levels (e.g. rain=3,reinforcements=2 or all=5 or all=0)",
     )
     parser.add_argument(
+        "--stage-budget",
+        action="store_true",
+        help="For direct level jumps: grant compliant stage progression budget (unlocked_level=N, stars=(N-1)*stars_per_level, memory-only)",
+    )
+    parser.add_argument(
+        "--stars-per-level",
+        type=int,
+        default=3,
+        help="Stars per preceding level when --stage-budget is enabled (default: 3)",
+    )
+    parser.add_argument(
         "--sandbox-loadout",
         action="store_true",
-        help="Allow --upgrades to exceed current save-slot stars (memory-only, never modifies save file)",
+        help="Allow --upgrades/--hero to exceed progression limits (memory-only, never modifies save file)",
     )
     parser.add_argument("--out-dir", type=str, default=str(ROOT_DIR / "runs"), help="Directory to save run reports")
     parser.add_argument(
@@ -248,10 +259,24 @@ def main() -> int:
     try:
         with KRBridge(port=args.port) as bridge:
             if args.dump_meta:
-                meta = bridge.get_meta_state(slot_idx=args.slot)
+                stage_lvl = levels[0] if (args.stage_budget and levels) else None
+                meta = bridge.get_meta_state(
+                    slot_idx=args.slot,
+                    stage_level=stage_lvl,
+                    stars_per_level=args.stars_per_level,
+                )
                 print(json.dumps(meta, indent=2, ensure_ascii=False), flush=True)
             elif args.dump_map:
                 for lvl in levels:
+                    meta = {}
+                    try:
+                        meta = bridge.get_meta_state(
+                            slot_idx=args.slot,
+                            stage_level=lvl if args.stage_budget else None,
+                            stars_per_level=args.stars_per_level,
+                        )
+                    except Exception:
+                        meta = {}
                     bridge.start_level(
                         level_idx=lvl,
                         level_mode=args.mode,
@@ -269,6 +294,13 @@ def main() -> int:
                     summary["wave_total"] = raw_state["macro"]["wave_total"]
                     summary["powers"] = [p["id"] for p in raw_state["powers"]]
                     summary["has_hero"] = raw_state.get("hero") is not None
+                    if meta:
+                        summary["meta_state"] = {
+                            "slot_idx": meta.get("slot_idx", args.slot),
+                            "total_stars": meta.get("total_stars", 0),
+                            "unlocked_level": meta.get("unlocked_level", 0),
+                            "unlocked_heroes": meta.get("unlocked_heroes", []),
+                        }
 
                     map_file = out_root / f"map_L{lvl:02d}_m{args.mode}_d{args.diff}.json"
                     png_file = out_root / f"map_L{lvl:02d}_m{args.mode}_d{args.diff}.png"
@@ -277,11 +309,18 @@ def main() -> int:
                     map_file.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
                     up = summary.get("upgrades", {})
                     up_tot = sum(int(v) for v in up.values()) if up else 0
+                    meta_tag = ""
+                    if meta:
+                        meta_tag = (
+                            f", slot_stars={meta.get('total_stars', 0)}, "
+                            f"unlocked_lv={meta.get('unlocked_level', 0)}, "
+                            f"unlocked_heroes={meta.get('unlocked_heroes', [])}"
+                        )
                     print(
                         f"=== Level {lvl} ({summary['level_name']}) | gold={summary['initial_gold']}g, "
                         f"lives={summary['initial_lives']}, waves={summary['wave_total']}, "
                         f"powers={summary['powers']}, hero={summary['has_hero']}, "
-                        f"upgrades={up}(total={up_tot}) ===",
+                        f"upgrades={up}(total={up_tot}){meta_tag} ===",
                         flush=True,
                     )
                     print("\n--- Visual Map & Reading Guide ---", flush=True)
@@ -314,6 +353,8 @@ def main() -> int:
                         battle_map_path=run_dir / "battle_overlay.png",
                         loadout=cli_loadout,
                         sandbox_loadout=args.sandbox_loadout,
+                        stage_budget=args.stage_budget,
+                        stars_per_level=args.stars_per_level,
                     )
                     batch_reports.append(report)
                     (run_dir / "report.json").write_text(
