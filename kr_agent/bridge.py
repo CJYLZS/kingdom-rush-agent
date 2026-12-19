@@ -264,6 +264,18 @@ class KRBridge:
     def get_raw_state(self) -> dict[str, Any]:
         return self.call("get_raw_state")
 
+    def get_combat_stats(self) -> dict[str, Any]:
+        """Return P2 per-slot / per-bucket combat telemetry.
+
+        Telemetry is optional: an older game adapter, an inactive hook or a
+        transport error must never fail a run, so failures collapse to ``{}``.
+        """
+        try:
+            result = self.call("get_combat_stats")
+        except Exception:
+            return {}
+        return result if isinstance(result, dict) else {}
+
     # ---- Phase 3 Low-Level Atomic Action API (Adapter Contract) ----
 
     def act_build_or_upgrade(self, slot_id: str, target: str) -> dict[str, Any]:

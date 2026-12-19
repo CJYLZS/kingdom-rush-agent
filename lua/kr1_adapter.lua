@@ -173,6 +173,28 @@ local function install_loadout_hook()
 	end
 end
 
+local combat_stats_mod = nil
+
+local function ensure_combat_stats_hook()
+	local ok_c, cs = pcall(require, "combat_stats")
+	if ok_c and type(cs) == "table" then
+		combat_stats_mod = cs
+	end
+	if not systems_mod then
+		local ok_s, sm = pcall(require, "systems")
+		if ok_s then
+			systems_mod = sm
+		end
+	end
+	if combat_stats_mod and systems_mod then
+		local ok_i, res = pcall(combat_stats_mod.install, systems_mod)
+		if ok_i and res == true then
+			return true
+		end
+	end
+	return false
+end
+
 local function in_active_game()
 	return director
 		and director.active_item
@@ -342,6 +364,7 @@ end
 
 local function register(bridge)
 	install_loadout_hook()
+	ensure_combat_stats_hook()
 	bridge.auto_dismiss_popups = true
 	local last_noti_dismiss_time = 0
 
@@ -365,6 +388,17 @@ local function register(bridge)
 	bridge.handlers.set_auto_dismiss_popups = function(args)
 		bridge.auto_dismiss_popups = not (args and args.enabled == false)
 		return { auto_dismiss_popups = bridge.auto_dismiss_popups }
+	end
+
+	bridge.handlers.get_combat_stats = function()
+		if not in_active_game() then
+			error("not in active game")
+		end
+		ensure_combat_stats_hook()
+		if not combat_stats_mod then
+			error("combat_stats module unavailable")
+		end
+		return combat_stats_mod.get_stats(game.store)
 	end
 
 	bridge.handlers.get_meta_state = function(args)

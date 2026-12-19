@@ -218,6 +218,28 @@ bridge.handlers.quit = function()
 	return { quitting = true }
 end
 
+-- P2 shared combat contribution telemetry.  Adapters also install the health
+-- hook at register time and expose this handler; this fallback keeps the RPC
+-- available even if an adapter was loaded without its own registration hook.
+bridge.handlers.get_combat_stats = function()
+	if not in_active_game() then
+		error("not in active game")
+	end
+	local ok_c, cs = pcall(require, "combat_stats")
+	if not (ok_c and type(cs) == "table") then
+		error("combat_stats module unavailable: " .. tostring(cs))
+	end
+	local ok_s, systems = pcall(require, "systems")
+	if ok_s then
+		pcall(cs.install, systems)
+	end
+	local ok_g, stats = pcall(cs.get_stats, game.store)
+	if not ok_g then
+		error("get_combat_stats failed: " .. tostring(stats))
+	end
+	return stats
+end
+
 -- ============================================================================
 -- Request Dispatch & Non-blocking Poll Loop
 -- ============================================================================
@@ -357,6 +379,17 @@ if ok_adapter and adapter and adapter.register then
 	end
 else
 	bridge.adapter_name = nil
+end
+
+-- Installs idempotently alongside the adapter's own registration attempt.
+do
+	local ok_cs, cs = pcall(require, "combat_stats")
+	if ok_cs and type(cs) == "table" then
+		local ok_sys, systems = pcall(require, "systems")
+		if ok_sys then
+			pcall(cs.install, systems)
+		end
+	end
 end
 
 -- Official Kingdom Rush custom_script hook table

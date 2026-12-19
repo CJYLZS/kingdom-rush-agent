@@ -56,6 +56,7 @@ def load_report(path_str: str) -> dict[str, Any]:
         "leak_breakdown",
         "power_telemetry",
         "barrack_telemetry",
+        "combat_stats",
         "defense_coverage",
         "final_towers",
         "upgrades",
@@ -112,6 +113,7 @@ def _build_report(data: dict[str, Any]) -> RunReport:
         leak_breakdown=data.get("leak_breakdown", {}),
         power_telemetry=data.get("power_telemetry", {}),
         barrack_telemetry=data.get("barrack_telemetry", {}),
+        combat_stats=data.get("combat_stats", {}) if isinstance(data.get("combat_stats"), dict) else {},
         gold_idle_streaks=data.get("gold_idle_streaks", []),
         stall_events=data.get("stall_events", []),
         defense_coverage=data.get("defense_coverage", {}),
@@ -150,6 +152,58 @@ def show_brief(data: dict[str, Any]) -> None:
         for sid, t in sorted(report.final_towers.items(), key=lambda kv: (0, int(kv[0])) if kv[0].isdigit() else (1, kv[0]))
     ]
     print(f"- Final Towers ({len(towers)}): {', '.join(towers) or 'none'}")
+    combat = report.combat_stats if isinstance(report.combat_stats, dict) else {}
+    if combat:
+        by_slot = combat.get("by_slot") if isinstance(combat.get("by_slot"), dict) else {}
+        totals_c = combat.get("totals") if isinstance(combat.get("totals"), dict) else {}
+
+        def _cnum(value: Any) -> float:
+            try:
+                return float(value or 0.0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        def _cint(value: Any) -> int:
+            try:
+                return int(round(float(value or 0.0)))
+            except (TypeError, ValueError):
+                return 0
+
+        def _cslot_key(item: tuple[str, Any]) -> tuple[int, int, str]:
+            text = str(item[0])
+            return (0, int(text), "") if text.isdigit() else (1, 0, text)
+
+        slot_rows: list[tuple[float, str, dict[str, Any]]] = []
+        for sid, rec in by_slot.items():
+            if isinstance(rec, dict):
+                slot_rows.append((_cnum(rec.get("damage")), str(rec.get("slot_id", sid)), rec))
+        slot_rows.sort(key=lambda item: (-item[0], _cslot_key((item[1], None))))
+        total_c = _cnum(totals_c.get("total_damage"))
+        if total_c <= 0:
+            buckets_c = combat.get("buckets") if isinstance(combat.get("buckets"), dict) else {}
+            total_c = sum(row[0] for row in slot_rows) + sum(
+                _cnum(rec.get("damage")) for rec in buckets_c.values() if isinstance(rec, dict)
+            )
+        top_parts: list[str] = []
+        for damage, sid, rec in slot_rows[:3]:
+            share = (100.0 * damage / total_c) if total_c > 0 else 0.0
+            ttype = str(rec.get("tower_type") or rec.get("tower") or "?")
+            top_parts.append(
+                f"s{sid}:{ttype} L{_cint(rec.get('level'))} {damage:.0f}dmg ({share:.1f}%, {_cint(rec.get('kills'))}k)"
+            )
+        print(f"- Combat Top 3 Towers: {', '.join(top_parts) or 'none'}")
+        block_parts: list[str] = []
+        for _damage, sid, rec in sorted(
+            (row for row in slot_rows if _cnum(row[2].get("block_seconds")) > 0
+             or _cnum(row[2].get("soldier_damage_taken")) > 0 or _cint(row[2].get("soldier_deaths")) > 0),
+            key=lambda row: (-_cnum(row[2].get("block_seconds")), row[0], _cslot_key((row[1], None))),
+        ):
+            block_parts.append(
+                f"s{sid}:block={_cnum(rec.get('block_seconds')):.1f}s,"
+                f"taken={_cnum(rec.get('soldier_damage_taken')):.0f},"
+                f"deaths={_cint(rec.get('soldier_deaths'))}"
+            )
+        print(f"- Barracks Blocking: {', '.join(block_parts) or 'none'}")
     cov = report.defense_coverage or {}
     if "fixable_blind_spots" in cov:
         print(
@@ -289,6 +343,11 @@ def show_economy(data: dict[str, Any]) -> None:
     print("\n".join(report._power_telemetry_markdown(detailed=True)))
 
 
+def show_combat(data: dict[str, Any]) -> None:
+    report = _build_report(data)
+    print("\n".join(report._combat_contributions_markdown()))
+
+
 def show_single(data: dict[str, Any], wave_range: tuple[int, int] | None) -> None:
     report = _build_report(data)
     print(report.to_prompt_summary())
@@ -355,6 +414,7 @@ def main() -> int:
     parser.add_argument("--timeline", action="store_true", help="Print chronological build/upgrade, power cast, and leak timeline")
     parser.add_argument("--leaks", action="store_true", help="Print the P1 Leak Forensics section from leak_forensics")
     parser.add_argument("--economy", action="store_true", help="Print Economy & Wave-Call Ledger plus Fire Rain / Reinforcement cast details")
+    parser.add_argument("--combat", action="store_true", help="Print the P2 Combat Contributions table (per-slot damage / kills / blocking)")
     parser.add_argument("--waves", type=str, default=None, help="Filter detailed leaks by wave or range (e.g. 9-13)")
     parser.add_argument("--diff", nargs=2, metavar=("BASE", "CAND"), help="Compare two run directories/reports")
     args = parser.parse_args()
@@ -365,10 +425,15 @@ def main() -> int:
     if not args.run_path:
         parser.error("Provide a run directory/report.json or use --diff BASE CAND")
     data = _load_report(args.run_path)
-    if args.brief or args.timeline or args.leaks or args.economy:
+    if args.brief or args.timeline or args.leaks or args.economy or args.combat:
         printed = False
         if args.brief:
             show_brief(data)
+            printed = True
+        if args.combat:
+            if printed:
+                print()
+            show_combat(data)
             printed = True
         if args.timeline:
             if printed:

@@ -39,7 +39,7 @@ When assigned a level (e.g. Level `N`, `--game kr1` or `--game kr3`, default `--
    python -u scripts/run_strategy.py strategies/level05.py --level 5 --mode 1 --diff 2 --speed 8 --stage-budget
    ```
    - *Execution environment note*: `run_strategy.py` launches the local Steam game binary, talks over loopback TCP `127.0.0.1:17777`, and writes artifacts to `runs/`. In sandboxed shells (e.g. `workspace-write`), if writing to `runs/` fails with `PermissionError`, **request escalation immediately on the first failure** — do not waste turns checking ACLs, retrying with `python -B`, or probing workarounds.
-4. **Diagnose `RunReport` + `battle_overlay.png`** (use `python -B scripts/analyze_run.py runs/<run_dir> --brief --timeline --leaks --economy` instead of writing ad-hoc scripts to parse JSON), patch **1–2 targeted hypotheses per iteration** in `strategies/levelNN.py` (avoid changing 5–6 things at once so gains stay attributable), and re-run with `--compare <prev_timestamp>`.
+4. **Diagnose `RunReport` + `battle_overlay.png`** (use `python -B scripts/analyze_run.py runs/<run_dir> --brief --timeline --leaks --economy --combat` instead of writing ad-hoc scripts to parse JSON), patch **1–2 targeted hypotheses per iteration** in `strategies/levelNN.py` (avoid changing 5–6 things at once so gains stay attributable), and re-run with `--compare <prev_timestamp>`.
 
 ### Loadout Modes (Strictly No Cheating)
 - **Direct level jump (`--stage-budget`, recommended)**: Memory-only compliant progression (`unlocked_level=N`, Campaign `--mode 1`: `total_stars=(N-1)*3`; Heroic/Iron `--mode 2|3`: `total_stars=N*3` since challenge modes unlock after 3★ Campaign clear; override stars per level with `--stars-per-level`).
@@ -247,11 +247,12 @@ When a run ends in `DEFEAT`, `ABORTED`, or `< 3 stars`, diagnose **all** of the 
    - Use the offline analyzer (instead of writing ad-hoc inline Python or PowerShell JSON queries) without relaunching the game:
      ```bash
      python -B scripts/analyze_run.py runs/<run_dir> --brief --timeline
-     python -B scripts/analyze_run.py runs/<run_dir> --leaks --economy
+     python -B scripts/analyze_run.py runs/<run_dir> --leaks --economy --combat
      python -B scripts/analyze_run.py runs/<run_dir> --waves 9-13
      python -B scripts/analyze_run.py --diff runs/<baseline_dir> runs/<candidate_dir>
      ```
      - `--leaks` prints **`Leak Forensics`**: each leaked enemy's `first_unblocked_t`, `unblocked_duration_s`, HP decay samples, traversed towers, and nearby Fire Rain / Reinforcements distances within the final 20s.
      - `--economy` prints **`Economy & Wave-Call Ledger`**: per-wave start/end/spent/earned gold, `can_call_window_s`, `call_delay_s`, early-call bonus/CD saved, plus Reinforcements and Fire Rain hit details.
+     - `--combat` prints **`Combat Contributions`**: exact Lua-observed per-slot damage, share%, kills, hits, barrack `block_s` / `soldier_damage_taken` / `soldier_deaths`, plus `hero`, `offensive_power`, and `reinforcements` buckets.
 8. **Prevent Regressions (`--compare`)**:
    - After editing a strategy, always re-run with `--compare <prev_timestamp>` to verify `Batch Summary` shows no `REGRESSED` levels before accepting the change.

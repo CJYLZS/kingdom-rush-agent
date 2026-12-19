@@ -107,6 +107,7 @@ class RunReport:
     leak_breakdown: dict[str, Any] = field(default_factory=dict)
     power_telemetry: dict[str, Any] = field(default_factory=dict)
     barrack_telemetry: dict[str, Any] = field(default_factory=dict)
+    combat_stats: dict[str, Any] = field(default_factory=dict)
     gold_idle_streaks: list[dict[str, Any]] = field(default_factory=list)
     stall_events: list[dict[str, Any]] = field(default_factory=list)
     defense_coverage: dict[str, Any] = field(default_factory=dict)
@@ -151,6 +152,7 @@ class RunReport:
             "leak_breakdown": self.leak_breakdown,
             "power_telemetry": self.power_telemetry,
             "barrack_telemetry": self.barrack_telemetry,
+            "combat_stats": self.combat_stats,
             "gold_idle_streaks": self.gold_idle_streaks,
             "stall_events": self.stall_events,
             "defense_coverage": self.defense_coverage,
@@ -395,6 +397,109 @@ class RunReport:
                 )
             if len(rnf) > len(shown_rnf):
                 lines.append(f"  - (+{len(rnf) - len(shown_rnf)} more Reinforcement casts in report.json)")
+        return lines
+
+    def _combat_contributions_markdown(self) -> list[str]:
+        """Render the compact P2 per-slot contribution table and bucket summary."""
+        lines = ["## Combat Contributions"]
+        stats = self.combat_stats if isinstance(self.combat_stats, dict) else {}
+        if not stats:
+            lines.append("- (no combat stats recorded)")
+            return lines
+
+        by_slot = stats.get("by_slot")
+        if not isinstance(by_slot, dict):
+            by_slot = {}
+        buckets = stats.get("buckets")
+        if not isinstance(buckets, dict):
+            buckets = {}
+        totals = stats.get("totals")
+        if not isinstance(totals, dict):
+            totals = {}
+
+        def _num(value: Any) -> float:
+            try:
+                return float(value or 0.0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        def _int(value: Any) -> int:
+            try:
+                return int(round(float(value or 0.0)))
+            except (TypeError, ValueError):
+                return 0
+
+        def _dmg(value: float) -> str:
+            return f"{value:.0f}" if abs(value - round(value)) < 1e-6 else f"{value:.1f}"
+
+        def _slot_key(slot_id: str) -> tuple[int, int, str]:
+            text = str(slot_id)
+            if text.isdigit():
+                return (0, int(text), "")
+            return (1, 0, text)
+
+        rows: list[tuple[float, str, dict[str, Any]]] = []
+        for sid, rec in by_slot.items():
+            if not isinstance(rec, dict):
+                rec = {}
+            rows.append((_num(rec.get("damage")), str(rec.get("slot_id", sid)), rec))
+        rows.sort(key=lambda item: (-item[0], _slot_key(item[1])))
+
+        total_damage = _num(totals.get("total_damage"))
+        if total_damage <= 0:
+            total_damage = sum(row[0] for row in rows) + sum(
+                _num(rec.get("damage")) for rec in buckets.values() if isinstance(rec, dict)
+            )
+
+        if stats.get("hook_active") is False:
+            lines.append("- hook_active=false (combat hook was not active for this run)")
+        lines.append("| slot | tower | damage | share% | kills | hits | block_s | sol_deaths |")
+        lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
+        if rows:
+            for damage, slot_id, rec in rows:
+                tower_type = str(rec.get("tower_type") or rec.get("tower") or "?")
+                tower_label = f"{tower_type} L{_int(rec.get('level'))}"
+                share = (100.0 * damage / total_damage) if total_damage > 0 else 0.0
+                lines.append(
+                    f"| {slot_id} | {tower_label} | {_dmg(damage)} | {share:.1f}% | "
+                    f"{_int(rec.get('kills'))} | {_int(rec.get('hits'))} | "
+                    f"{_num(rec.get('block_seconds')):.1f} | {_int(rec.get('soldier_deaths'))} |"
+                )
+        else:
+            lines.append("| - | - | 0 | 0.0% | 0 | 0 | 0.0 | 0 |")
+
+        bucket_names = ["hero", "offensive_power", "reinforcements", "unattributed"]
+        extra_names = sorted(
+            name for name in buckets if name not in bucket_names and isinstance(buckets.get(name), dict)
+        )
+        bucket_parts: list[str] = []
+        for name in bucket_names + extra_names:
+            rec = buckets.get(name)
+            if not isinstance(rec, dict):
+                rec = {}
+            bd = _num(rec.get("damage"))
+            bshare = (100.0 * bd / total_damage) if total_damage > 0 else 0.0
+            bucket_parts.append(
+                f"{name}={_dmg(bd)}dmg({bshare:.1f}%,{_int(rec.get('kills'))}k,{_int(rec.get('hits'))}h)"
+            )
+        lines.append("- Non-tower buckets: " + "; ".join(bucket_parts))
+        unattributed_damage = _num(totals.get("unattributed_damage"))
+        if "unattributed_damage" not in totals:
+            unattr_rec = buckets.get("unattributed")
+            unattributed_damage = _num(unattr_rec.get("damage")) if isinstance(unattr_rec, dict) else 0.0
+        attributed_damage = totals.get("attributed_damage")
+        attributed_value = _num(attributed_damage) if attributed_damage is not None else total_damage - unattributed_damage
+        total_kills = totals.get("total_kills")
+        if total_kills is None:
+            total_kills = sum(_int(rec.get("kills")) for _d, _sid, rec in rows) + sum(
+                _int(rec.get("kills")) for rec in buckets.values() if isinstance(rec, dict)
+            )
+        lines.append(
+            f"- Totals: total_damage={_dmg(total_damage)}, "
+            f"attributed_damage={_dmg(attributed_value)}, "
+            f"unattributed_damage={_dmg(unattributed_damage)}, "
+            f"total_kills={_int(total_kills)}"
+        )
         return lines
 
     def to_markdown(self) -> str:
@@ -642,6 +747,8 @@ class RunReport:
         lines.extend(self._economy_ledger_markdown())
         lines.append("")
         lines.extend(self._power_telemetry_markdown())
+        lines.append("")
+        lines.extend(self._combat_contributions_markdown())
         if self.battle_map_path:
             lines.append(
                 render_battle_reading_guide(
@@ -1737,6 +1844,19 @@ class StrategyRunner:
 
             time.sleep(self.poll_interval_s)
 
+        # P2: pull the accumulated per-slot / per-bucket combat telemetry before
+        # finalizing the report.  Older adapters (and some test doubles) do not
+        # implement this RPC; failures are deliberately harmless.
+        combat_stats: dict[str, Any] = {}
+        try:
+            combat_getter = getattr(self.bridge, "get_combat_stats", None)
+            if callable(combat_getter):
+                fetched_combat = combat_getter()
+                if isinstance(fetched_combat, dict):
+                    combat_stats = fetched_combat
+        except Exception:
+            combat_stats = {}
+
         final_ts = float(final_macro.get("tick_ts", 0.0))
         _flush_idle_streak(int(final_macro.get("wave", last_wave)), final_ts)
 
@@ -1977,6 +2097,7 @@ class StrategyRunner:
             leak_breakdown=leak_breakdown,
             power_telemetry=power_telemetry,
             barrack_telemetry=barrack_telemetry,
+            combat_stats=combat_stats,
             gold_idle_streaks=gold_idle_streaks,
             stall_events=stall_events,
             defense_coverage=defense_coverage,
