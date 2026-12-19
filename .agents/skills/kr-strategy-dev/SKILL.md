@@ -30,16 +30,16 @@ When assigned a level (e.g. Level `N`, `--game kr1` or `--game kr3`, default `--
    python -u scripts/run_strategy.py --game kr3 --dump-map --level 2 --mode 1 --diff 2 --stage-budget
    python -u scripts/run_strategy.py --game kr3 --print-catalog
    ```
-   - `--dump-map` prints everything you need: `gold`, `lives`, `waves`, `powers`, `slot_stars`, `unlocked_lv`, `unlocked_heroes`, `max_upgrade_level`, `locked_towers`, `prebuilt_towers`, `coverage_rally`, `Road Flow & Slot Order`, and `map_LXX_mX_dX.png`.
+   - `--dump-map` prints everything you need: `gold`, `lives`, `waves`, `powers`, `slot_stars`, `unlocked_lv`, `unlocked_heroes`, `max_upgrade_level`, `locked_towers`, `prebuilt_towers`, `coverage_rally`, `Road Flow & Slot Order`, **`Shared Path Equivalences`**, **`Slot Coverage Matrix` (160px/180px)**, **`Segment Slot Density`**, and `map_LXX_mX_dX.png`. Use those tables directly to confirm crossfire over barrack rally points and shared-lane progress mappings — never crop PNGs or count pixels manually.
    - **No-Spoiler Policy (Fair Play)**: `--dump-map` intentionally does **NOT** spoil unseen future waves. **NEVER search the web or fetch wikis** for wave lists or enemy stats — run a fast 8x `v1` probe instead, and read the exact runtime HP/armor/magic-resistance stats of every enemy you encountered directly from `RunReport` (`Encountered Enemies (this run)`).
    - **NEVER waste turns reading `decompiled/`, `lua/`, or `kr_agent/` source code** or writing scripts to parse game archives.
-2. **Create `strategies/levelNN.py`** subclassing `BaseStrategy` and reusing `strategies/common.py` (`TacticalMicro`). Check `locked_towers` and `prebuilt_towers` before designing `wave0_ready` so Wave 1 always starts cleanly.
+2. **Create `strategies/levelNN.py`** subclassing `BaseStrategy` and reusing `strategies/common.py` (`TacticalMicro`). Check `locked_towers` and `prebuilt_towers` before designing `wave0_ready` so Wave 1 always starts cleanly. For syntax checks, use `python -B -c "import ast, pathlib; ast.parse(pathlib.Path('strategies/levelNN.py').read_text(encoding='utf-8'))"` (avoid `py_compile`, which tries to write `__pycache__`).
 3. **Simulate at 8x** (use the same `--stage-budget` flag if enabled above):
    ```bash
    python -u scripts/run_strategy.py strategies/level05.py --level 5 --mode 1 --diff 2 --speed 8 --stage-budget
    ```
    - *Execution environment note*: `run_strategy.py` launches the local Steam game binary, talks over loopback TCP `127.0.0.1:17777`, and writes artifacts to `runs/`. In sandboxed shells (e.g. `workspace-write`), if writing to `runs/` fails with `PermissionError`, **request escalation immediately on the first failure** — do not waste turns checking ACLs, retrying with `python -B`, or probing workarounds.
-4. **Diagnose `RunReport` + `battle_overlay.png`** (use `python scripts/analyze_run.py runs/<run_dir> --brief --timeline` instead of writing ad-hoc inline Python scripts to parse JSON), patch `strategies/levelNN.py`, and re-run with `--compare <prev_timestamp>`.
+4. **Diagnose `RunReport` + `battle_overlay.png`** (use `python -B scripts/analyze_run.py runs/<run_dir> --brief --timeline --leaks --economy` instead of writing ad-hoc scripts to parse JSON), patch **1–2 targeted hypotheses per iteration** in `strategies/levelNN.py` (avoid changing 5–6 things at once so gains stay attributable), and re-run with `--compare <prev_timestamp>`.
 
 ### Loadout Modes (Strictly No Cheating)
 - **Direct level jump (`--stage-budget`, recommended)**: Memory-only compliant progression (`unlocked_level=N`, Campaign `--mode 1`: `total_stars=(N-1)*3`; Heroic/Iron `--mode 2|3`: `total_stars=N*3` since challenge modes unlock after 3★ Campaign clear; override stars per level with `--stars-per-level`).
@@ -155,6 +155,9 @@ Read the printed Markdown `RunReport` (including `Save Profile`, `Fire Rain Log`
 - `prebuilt_towers`: list of pre-built/special towers already on slots at Wave 0 (`{ slot_id, template_name, tower_type, level, can_be_sold, upgrade_options }`) — **check this before assuming a slot is empty or follows the standard Lv1->Lv4 tree!**
 - `paths`: list of `{ path_id, active, length_px, start_xy, end_xy, connected_to }`
 - `shared_segments`: list of road segments where multiple paths overlap (`type`: `SHARED_START` / `SHARED_MERGE`, `paths`, `slots`)
+- `shared_path_equivalences`: explicit `P1@pct <-> P2@pct` mappings on shared road segments
+- `slot_coverage_matrix`: per-slot crossfire coverage over each slot's center and default rally point (`160px` standard / `180px` long range)
+- `segment_slot_density`: per-path 10% road buckets showing how many slots can cover each segment
 - `slots`: list of:
   - `slot_id` (`str`, e.g. `"3"`)
   - `blocked` (`bool`), `unblock_price` (`int`)
@@ -241,11 +244,14 @@ When a run ends in `DEFEAT`, `ABORTED`, or `< 3 stars`, diagnose **all** of the 
    - Check **barrack rally markers** (`R:P#@#%`) and **hero final marker** (teal `H#` circle) on `battle_overlay.png` to verify soldiers and hero stand inside overlapping Artillery/Mage range rings and cover both lanes at merges.
    - `Gold Idle Streaks (>=120g for >=20s)` -> check if marked `saving_for=<slot->target>` (intentional saving for a planned upgrade is fine); otherwise an unaffordable/unreachable upgrade is stalling economy.
    - `FIXABLE_BLIND_SPOTS` & `battle_overlay.png` -> inspect the PNG visually to spot uncovered red-glow road segments that have nearby slots (ignore `unbuildable_no_slot` map tails with no slots), then add crossfire towers there.
-   - Use the offline analyzer (instead of writing ad-hoc inline Python) without relaunching the game:
+   - Use the offline analyzer (instead of writing ad-hoc inline Python or PowerShell JSON queries) without relaunching the game:
      ```bash
-     python scripts/analyze_run.py runs/<run_dir> --brief --timeline
-     python scripts/analyze_run.py runs/<run_dir> --waves 9-13
-     python scripts/analyze_run.py --diff runs/<baseline_dir> runs/<candidate_dir>
+     python -B scripts/analyze_run.py runs/<run_dir> --brief --timeline
+     python -B scripts/analyze_run.py runs/<run_dir> --leaks --economy
+     python -B scripts/analyze_run.py runs/<run_dir> --waves 9-13
+     python -B scripts/analyze_run.py --diff runs/<baseline_dir> runs/<candidate_dir>
      ```
+     - `--leaks` prints **`Leak Forensics`**: each leaked enemy's `first_unblocked_t`, `unblocked_duration_s`, HP decay samples, traversed towers, and nearby Fire Rain / Reinforcements distances within the final 20s.
+     - `--economy` prints **`Economy & Wave-Call Ledger`**: per-wave start/end/spent/earned gold, `can_call_window_s`, `call_delay_s`, early-call bonus/CD saved, plus Reinforcements and Fire Rain hit details.
 8. **Prevent Regressions (`--compare`)**:
    - After editing a strategy, always re-run with `--compare <prev_timestamp>` to verify `Batch Summary` shows no `REGRESSED` levels before accepting the change.

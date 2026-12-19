@@ -26,13 +26,50 @@ if str(ROOT_DIR) not in sys.path:
 from kr_agent.runner import RunReport
 
 
-def _load_report(path_str: str) -> dict[str, Any]:
+def load_report(path_str: str) -> dict[str, Any]:
+    """Load a saved report dict, filling defaults for legacy report.json files."""
     p = Path(path_str)
     if p.is_dir():
         p = p / "report.json"
     if not p.is_file():
         raise FileNotFoundError(f"report.json not found at {p}")
-    return json.loads(p.read_text(encoding="utf-8"))
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"report.json is not a JSON object: {p}")
+    # P1 fields were added after older runs were saved; always expose safe
+    # empty containers so downstream rendering never depends on key presence.
+    for field_name in ("leak_forensics", "economy_ledger", "reinforcement_casts"):
+        if not isinstance(data.get(field_name), list):
+            data[field_name] = []
+    for field_name in (
+        "leaks",
+        "fire_rain_casts",
+        "wave_snapshots",
+        "time_slice_snapshots",
+        "build_timeline",
+        "runtime_errors",
+        "locked_towers",
+    ):
+        if not isinstance(data.get(field_name), list):
+            data[field_name] = []
+    for field_name in (
+        "leak_breakdown",
+        "power_telemetry",
+        "barrack_telemetry",
+        "defense_coverage",
+        "final_towers",
+        "upgrades",
+        "hero_telemetry",
+        "encountered_enemies",
+        "action_summary",
+    ):
+        if not isinstance(data.get(field_name), dict):
+            data[field_name] = {}
+    return data
+
+
+# Backwards-compatible private alias used by older scripts.
+_load_report = load_report
 
 
 def _parse_wave_range(spec: str | None) -> tuple[int, int] | None:
@@ -85,6 +122,9 @@ def _build_report(data: dict[str, Any]) -> RunReport:
         hero_telemetry=data.get("hero_telemetry", {}),
         loadout_applied=data.get("loadout_applied"),
         fire_rain_casts=data.get("fire_rain_casts", []),
+        reinforcement_casts=data.get("reinforcement_casts", []),
+        leak_forensics=data.get("leak_forensics", []),
+        economy_ledger=data.get("economy_ledger", []),
         wave_snapshots=data.get("wave_snapshots", []),
         time_slice_snapshots=data.get("time_slice_snapshots", []),
         locked_hero=bool(data.get("locked_hero", False)),
@@ -127,13 +167,68 @@ def show_brief(data: dict[str, Any]) -> None:
         print(f"- Encountered Enemies: {'; '.join(e_brief)}")
     if report.leaks:
         print(f"- Leaks ({len(report.leaks)} events):")
+        forensics = report.leak_forensics or []
+
+        def _matching_forensics(lk: dict[str, Any], top_threat: dict[str, Any]) -> list[dict[str, Any]]:
+            matches: list[dict[str, Any]] = []
+            try:
+                lk_wave = int(lk.get("wave", 0) or 0)
+                lk_t = float(lk.get("tick_ts", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                lk_wave, lk_t = 0, 0.0
+            for rec in forensics:
+                if int(rec.get("leak_wave", 0) or 0) != lk_wave:
+                    continue
+                try:
+                    rec_t = float(rec.get("leak_time", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if abs(rec_t - lk_t) <= 0.11:
+                    matches.append(rec)
+            if not matches and top_threat.get("id") is not None:
+                try:
+                    top_id = int(top_threat["id"])
+                    matches = [rec for rec in forensics if int(rec.get("enemy_id", -1)) == top_id]
+                except (TypeError, ValueError):
+                    matches = []
+            return matches
+
+        def _forensic_brief(rec: dict[str, Any]) -> str:
+            try:
+                unblocked = float(rec.get("unblocked_duration_s", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                unblocked = 0.0
+            towers = rec.get("towers_traversed") or []
+            t_parts: list[str] = []
+            for t in towers[:4]:
+                if t.get("duration_s") is not None:
+                    detail = f"{float(t.get('duration_s', 0.0) or 0.0):.1f}s"
+                else:
+                    detail = f"{int(t.get('ticks_in_range', 0) or 0)}t"
+                t_parts.append(
+                    f"s{t.get('slot_id', '?')}:{t.get('tower_type', '?')} "
+                    f"L{t.get('level', 1)}({detail})"
+                )
+            if len(towers) > 4:
+                t_parts.append(f"+{len(towers) - 4}")
+            towers_txt = ", ".join(t_parts) or "none"
+            return f"unblocked={unblocked:.1f}s towers=[{towers_txt}]"
+
         for lk in report.leaks[:8]:
             th = lk["threats"][0] if lk.get("threats") else {}
             sw = f" spawned=W{th['spawn_wave']}" if th.get("spawn_wave") is not None else ""
+            recs = _matching_forensics(lk, th)
+            forensic_suffix = ""
+            if recs:
+                forensic_suffix = " | forensic: " + " ; ".join(
+                    _forensic_brief(rec) for rec in recs[:2]
+                )
+                if len(recs) > 2:
+                    forensic_suffix += f" ; (+{len(recs) - 2} more)"
             print(
                 f"  - W{lk['wave']:02d}@{lk['tick_ts']}s -{lk['lives_lost']}hp (left={lk['lives_after']}, gold={lk['gold']}g): "
                 f"{th.get('type', '?')} P{th.get('path_id', '?')}@{th.get('progress_pct', '?')}% hp={th.get('hp', '?')} "
-                f"tags={th.get('tags', [])}{sw}"
+                f"tags={th.get('tags', [])}{sw}{forensic_suffix}"
             )
 
 
@@ -180,6 +275,18 @@ def show_timeline(data: dict[str, Any], action_log: list[dict[str, Any]]) -> Non
     print(f"### Action & Battle Timeline ({len(events)} events)")
     for _, line in events:
         print(f"  {line}")
+
+
+def show_leak_forensics(data: dict[str, Any], limit: int | None = None) -> None:
+    report = _build_report(data)
+    print("\n".join(report._leak_forensics_markdown(limit=limit)))
+
+
+def show_economy(data: dict[str, Any]) -> None:
+    report = _build_report(data)
+    print("\n".join(report._economy_ledger_markdown()))
+    print()
+    print("\n".join(report._power_telemetry_markdown(detailed=True)))
 
 
 def show_single(data: dict[str, Any], wave_range: tuple[int, int] | None) -> None:
@@ -246,6 +353,8 @@ def main() -> int:
     parser.add_argument("run_path", nargs="?", help="Path to run directory or report.json")
     parser.add_argument("--brief", action="store_true", help="Print a concise 1-screen brief (towers, blind spots, enemies, leaks)")
     parser.add_argument("--timeline", action="store_true", help="Print chronological build/upgrade, power cast, and leak timeline")
+    parser.add_argument("--leaks", action="store_true", help="Print the P1 Leak Forensics section from leak_forensics")
+    parser.add_argument("--economy", action="store_true", help="Print Economy & Wave-Call Ledger plus Fire Rain / Reinforcement cast details")
     parser.add_argument("--waves", type=str, default=None, help="Filter detailed leaks by wave or range (e.g. 9-13)")
     parser.add_argument("--diff", nargs=2, metavar=("BASE", "CAND"), help="Compare two run directories/reports")
     args = parser.parse_args()
@@ -256,11 +365,25 @@ def main() -> int:
     if not args.run_path:
         parser.error("Provide a run directory/report.json or use --diff BASE CAND")
     data = _load_report(args.run_path)
-    if args.brief or args.timeline:
+    if args.brief or args.timeline or args.leaks or args.economy:
+        printed = False
         if args.brief:
             show_brief(data)
+            printed = True
         if args.timeline:
+            if printed:
+                print()
             show_timeline(data, _load_action_log(args.run_path))
+            printed = True
+        if args.leaks:
+            if printed:
+                print()
+            show_leak_forensics(data)
+            printed = True
+        if args.economy:
+            if printed:
+                print()
+            show_economy(data)
     else:
         show_single(data, _parse_wave_range(args.waves))
     return 0

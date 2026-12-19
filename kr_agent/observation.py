@@ -301,6 +301,282 @@ class StaticMapAnalyzer:
             "kind": kind,
         }
 
+    def project_to_nearest_path_point(
+        self, x: float, y: float
+    ) -> tuple[int, float, float, tuple[float, float]]:
+        """Project a world point onto the nearest polyline segment of any path.
+
+        Returns ``(path_id, progress_pct, distance_px, (nearest_x, nearest_y))``.
+        Unlike :meth:`world_to_nearest_progress` this is continuous along each
+        path segment (not limited to map waypoint nodes), so it can be used for
+        arbitrary rally/cast points.
+        """
+        best_pid = 1
+        best_pct = 0.0
+        best_dist = float("inf")
+        best_xy = (float(x), float(y))
+        for pid in sorted(self.paths.keys()):
+            p = self.paths[pid]
+            if p.total_length <= 1e-6 or len(p.nodes) < p.start_node:
+                continue
+            first = p.start_node - 1
+            for rel in range(max(0, p.end_node - p.start_node)):
+                ax, ay = p.nodes[first + rel]
+                bx, by = p.nodes[first + rel + 1]
+                dx, dy = bx - ax, by - ay
+                seg2 = dx * dx + dy * dy
+                if seg2 <= 1e-9:
+                    continue
+                t = ((x - ax) * dx + (y - ay) * dy) / seg2
+                t = max(0.0, min(1.0, t))
+                px, py = ax + dx * t, ay + dy * t
+                dist = math.hypot(px - x, py - y)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_pid = pid
+                    cum0 = p._cum_dist[rel]
+                    cum1 = p._cum_dist[rel + 1]
+                    best_pct = ((cum0 + (cum1 - cum0) * t) / p.total_length) * 100.0
+                    best_xy = (px, py)
+        return best_pid, _round1(best_pct), _round1(best_dist), best_xy
+
+    def compute_shared_path_equivalences(
+        self,
+        dist_threshold: float = 25.0,
+        step_pct: float = 2.0,
+        dense_step_pct: float = 1.0,
+    ) -> list[dict[str, Any]]:
+        """Pair up progress coordinates on physically shared road stretches.
+
+        Two sampled points are considered shared when their world-space
+        Euclidean distance is ``<= dist_threshold`` (default 25px).  Each
+        returned equivalence contains both progress ranges, compact matched
+        samples and a human-readable ``label`` such as
+        ``P1@0-50% ≈ P2@0-42% (e.g. P1@25% ≈ P2@21%)``.
+        """
+        pids = sorted(self.paths.keys())
+        if len(pids) < 2:
+            return []
+
+        def _sample(pid: int, step: float) -> list[tuple[float, float, float]]:
+            p = self.paths[pid]
+            if p.total_length <= 1e-6:
+                return []
+            step = max(0.1, float(step))
+            n = max(1, int(math.floor(100.0 / step)))
+            pcts = sorted({min(100.0, round(i * step, 4)) for i in range(n + 1)} | {0.0, 100.0})
+            out: list[tuple[float, float, float]] = []
+            for pct in pcts:
+                wx, wy = p.progress_to_world(pct)
+                out.append((pct, wx, wy))
+            return out
+
+        coarse = {pid: _sample(pid, step_pct) for pid in pids}
+        dense = {pid: _sample(pid, dense_step_pct) for pid in pids}
+        equivalents: list[dict[str, Any]] = []
+
+        def _kind(a0: float, a1: float, b0: float, b1: float) -> str:
+            if a0 <= 8.0 and b0 <= 8.0:
+                return "SHARED_START"
+            if a1 >= 88.0 and b1 >= 88.0:
+                return "SHARED_MERGE"
+            return "SHARED_MID"
+
+        for i in range(len(pids)):
+            for j in range(i + 1, len(pids)):
+                pa, pb = pids[i], pids[j]
+                pts_a, pts_b = coarse[pa], dense[pb]
+                if not pts_a or not pts_b:
+                    continue
+                matches: list[tuple[int, float, float, float]] = []
+                for idx, (ap, ax, ay) in enumerate(pts_a):
+                    best_bp = 0.0
+                    best_d = float("inf")
+                    for bp, bx, by in pts_b:
+                        d = math.hypot(ax - bx, ay - by)
+                        if d < best_d:
+                            best_d = d
+                            best_bp = bp
+                    if best_d <= float(dist_threshold):
+                        matches.append((idx, ap, best_bp, best_d))
+                if not matches:
+                    continue
+
+                groups: list[list[tuple[int, float, float, float]]] = []
+                for match in matches:
+                    if not groups or match[0] != groups[-1][-1][0] + 1:
+                        groups.append([match])
+                    else:
+                        groups[-1].append(match)
+
+                for group in groups:
+                    if len(group) < 2:
+                        continue
+                    a0, a1 = group[0][1], group[-1][1]
+                    bvals = [m[2] for m in group]
+                    b0, b1 = min(bvals), max(bvals)
+                    # Keep up to five representative matched pairs (first,
+                    # last, middle and two evenly-spaced interior points).
+                    n_grp = len(group)
+                    picks: list[int] = []
+                    if n_grp <= 5:
+                        picks = list(range(n_grp))
+                    else:
+                        for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+                            picks.append(int(round(frac * (n_grp - 1))))
+                        picks = sorted(set(picks))
+                    samples = [
+                        {
+                            "path_a": pa,
+                            "a_progress": _round1(group[k][1]),
+                            "path_b": pb,
+                            "b_progress": _round1(group[k][2]),
+                            "distance_px": _round1(group[k][3]),
+                        }
+                        for k in picks
+                    ]
+                    mid = group[picks[len(picks) // 2]]
+                    label = (
+                        f"P{pa}@{a0:.0f}-{a1:.0f}% ≈ P{pb}@{b0:.0f}-{b1:.0f}% "
+                        f"(e.g. P{pa}@{mid[1]:.0f}% ≈ P{pb}@{mid[2]:.0f}%)"
+                    )
+                    equivalents.append({
+                        "path_a": pa,
+                        "range_a": [_round1(a0), _round1(a1)],
+                        "path_b": pb,
+                        "range_b": [_round1(b0), _round1(b1)],
+                        "kind": _kind(a0, a1, b0, b1),
+                        "max_distance_px": _round1(max(m[3] for m in group)),
+                        "samples": samples,
+                        "label": label,
+                    })
+        return equivalents
+
+    def compute_slot_coverage_matrix(self) -> list[dict[str, Any]]:
+        """For every slot, list who covers its own center and default rally point.
+
+        Coverage is reported separately for the standard 160px range and the
+        180px L2 archer long range, using the same range ellipse aspect as the
+        regular slot coverage fields.  Each entry has ``slot_id`` and
+        Euclidean ``distance_px`` from the covering slot's range center.
+        """
+        slot_ids = sorted(self.slots.keys(), key=lambda s: (0, int(s)) if s.isdigit() else (1, s))
+        std_range = float(self.standard_range)
+        long_range = 180.0
+        matrix: list[dict[str, Any]] = []
+
+        def _covered(tx: float, ty: float, radius: float) -> list[dict[str, Any]]:
+            items: list[dict[str, Any]] = []
+            for other in slot_ids:
+                os_ = self.slots[other]
+                ocx = float(os_["x"]) + float(os_.get("range_offset_x", 0.0))
+                ocy = float(os_["y"]) + float(os_.get("range_offset_y", 12.0))
+                if not _inside_ellipse(tx, ty, ocx, ocy, radius, self.range_aspect):
+                    continue
+                dist = math.hypot(tx - ocx, ty - ocy)
+                items.append({"slot_id": other, "distance_px": _round1(dist)})
+
+            def _sort_key(item: dict[str, Any]) -> tuple[Any, ...]:
+                sid = str(item["slot_id"])
+                return (
+                    float(item["distance_px"]),
+                    (0, int(sid)) if sid.isdigit() else (1, sid),
+                )
+
+            items.sort(key=_sort_key)
+            return items
+
+        for sid in slot_ids:
+            s = self.slots[sid]
+            cx, cy = float(s["x"]), float(s["y"])
+            drp = s.get("default_rally_pos")
+            if drp:
+                rx, ry = float(drp[0]), float(drp[1])
+                rpid, rpct, _, _ = self.project_to_nearest_path_point(rx, ry)
+                rsource = "default_rally_pos"
+                rxy = [_round1(rx), _round1(ry)]
+            else:
+                rpid, rpct, _, rxy_raw = self.project_to_nearest_path_point(cx, cy)
+                rsource = "nearest_path_point"
+                rxy = [_round1(rxy_raw[0]), _round1(rxy_raw[1])]
+            matrix.append({
+                "slot_id": sid,
+                "center": {
+                    "xy": [_round1(cx), _round1(cy)],
+                    "covered_std_160": _covered(cx, cy, std_range),
+                    "covered_long_180": _covered(cx, cy, long_range),
+                },
+                "rally": {
+                    "xy": rxy,
+                    "path_id": rpid,
+                    "progress_pct": rpct,
+                    "source": rsource,
+                    "covered_std_160": _covered(rxy[0], rxy[1], std_range),
+                    "covered_long_180": _covered(rxy[0], rxy[1], long_range),
+                },
+            })
+        return matrix
+
+    def compute_segment_slot_density(
+        self,
+        coverage_std: dict[str, list[dict[str, Any]]] | None = None,
+        coverage_long_180: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Per path / 10%-segment count of slots whose range intersects it.
+
+        Primary ``slot_count``/``slot_ids`` use the standard 160px range;
+        ``long_slot_count``/``long_slot_ids`` use the 180px L2-archer long
+        range.  ``density`` is HIGH at >=4 slots, MEDIUM at >=2, LOW at 1.
+        """
+        slot_ids = sorted(self.slots.keys(), key=lambda s: (0, int(s)) if s.isdigit() else (1, s))
+        if coverage_std is None or coverage_long_180 is None:
+            std_cov: dict[str, list[dict[str, Any]]] = {}
+            long_cov: dict[str, list[dict[str, Any]]] = {}
+            for sid in slot_ids:
+                s = self.slots[sid]
+                cx = float(s["x"]) + float(s.get("range_offset_x", 0.0))
+                cy = float(s["y"]) + float(s.get("range_offset_y", 12.0))
+                std_cov[sid] = self.compute_coverage(cx, cy, float(self.standard_range))
+                long_cov[sid] = self.compute_coverage(cx, cy, 180.0)
+            coverage_std = std_cov
+            coverage_long_180 = long_cov
+
+        density_rows: list[dict[str, Any]] = []
+        for pid in sorted(self.paths.keys()):
+            for bucket in range(10):
+                start = float(bucket * 10)
+                end = float((bucket + 1) * 10)
+
+                def _ids_for(cov: dict[str, list[dict[str, Any]]]) -> list[str]:
+                    ids: list[str] = []
+                    for sid in slot_ids:
+                        for iv in cov.get(sid, []):
+                            if int(iv["path_id"]) != pid:
+                                continue
+                            overlap = min(float(iv["end_pct"]), end) - max(float(iv["start_pct"]), start)
+                            if overlap > 1e-6:
+                                ids.append(sid)
+                                break
+                    return ids
+
+                ids_std = _ids_for(coverage_std)
+                ids_long = _ids_for(coverage_long_180)
+                count = len(ids_std)
+                density = "HIGH" if count >= 4 else ("MEDIUM" if count >= 2 else ("LOW" if count == 1 else "NONE"))
+                density_rows.append({
+                    "path_id": pid,
+                    "segment": f"{bucket * 10}-{(bucket + 1) * 10}%",
+                    "start_pct": start,
+                    "end_pct": end,
+                    "slot_count": count,
+                    "slot_ids": ids_std,
+                    "long_slot_count": len(ids_long),
+                    "long_slot_ids": ids_long,
+                    "density": density,
+                    "high_overlap": count >= 4,
+                })
+        return density_rows
+
     def render_flow_summary(self, summary: dict[str, Any] | None = None) -> str:
         """Render a concise text topology showing splits, merges, and slot order along each path."""
         s = summary or self.build_summary()
@@ -419,6 +695,7 @@ class StaticMapAnalyzer:
         slot_ids = sorted(self.slots.keys(), key=lambda s: (0, int(s)) if s.isdigit() else (1, s))
         cov_std: dict[str, list[dict[str, Any]]] = {}
         cov_long: dict[str, list[dict[str, Any]]] = {}
+        cov_long_180: dict[str, list[dict[str, Any]]] = {}
         cov_rally: dict[str, list[dict[str, Any]]] = {}
 
         for sid in slot_ids:
@@ -427,6 +704,7 @@ class StaticMapAnalyzer:
             cy = float(s["y"]) + float(s.get("range_offset_y", 12.0))
             cov_std[sid] = self.compute_coverage(cx, cy, self.standard_range)
             cov_long[sid] = self.compute_coverage(cx, cy, self.long_range)
+            cov_long_180[sid] = self.compute_coverage(cx, cy, 180.0)
             # Barrack rally check uses tower pos (or range_offset) with actual barrack rally_range
             cov_rally[sid] = self.compute_coverage(cx, cy, self.rally_range)
 
@@ -508,6 +786,12 @@ class StaticMapAnalyzer:
             reverse=True,
         )
 
+        # P1 static reconnaissance geometry: shared-lane progress mappings,
+        # center/rally coverage intersections, and per-10%-segment slot density.
+        shared_path_equivalences = self.compute_shared_path_equivalences()
+        slot_coverage_matrix = self.compute_slot_coverage_matrix()
+        segment_slot_density = self.compute_segment_slot_density(cov_std, cov_long_180)
+
         self._summary_cache = {
             "game_version": self.game_version,
             "level_idx": self.level_idx,
@@ -523,7 +807,10 @@ class StaticMapAnalyzer:
             "upgrades": self.upgrades,
             "paths": paths_summary,
             "shared_segments": shared_segments,
+            "shared_path_equivalences": shared_path_equivalences,
             "slots": slots_summary,
+            "slot_coverage_matrix": slot_coverage_matrix,
+            "segment_slot_density": segment_slot_density,
             "top_kill_zone_slots": kill_zones[:5],
         }
         self._summary_cache["flow_summary"] = self.render_flow_summary(self._summary_cache)

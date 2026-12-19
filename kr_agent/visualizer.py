@@ -693,6 +693,101 @@ def render_battle_overlay_png(
     )
 
 
+def _guide_slot_dist_list(items: list[dict[str, Any]], max_items: int = 4) -> str:
+    """Compact ``s12@88`` style list for the static map reading guide."""
+    if not items:
+        return "-"
+    parts: list[str] = []
+    for item in items[:max_items]:
+        sid = item.get("slot_id", "?")
+        try:
+            parts.append(f"s{sid}@{float(item.get('distance_px', 0.0)):.0f}")
+        except (TypeError, ValueError):
+            parts.append(f"s{sid}")
+    if len(items) > max_items:
+        parts.append(f"+{len(items) - max_items}")
+    return ",".join(parts)
+
+
+def _render_map_geometry_sections(summary: dict[str, Any]) -> list[str]:
+    """Render the P1 geometry fields in a compact, bounded-length form."""
+    lines: list[str] = []
+
+    equivalences = summary.get("shared_path_equivalences")
+    if equivalences is not None:
+        lines.append("Shared Path Equivalences (points <=25px apart; exact samples in JSON):")
+        if equivalences:
+            for seg in equivalences:
+                label = seg.get("label")
+                if not label:
+                    ra = seg.get("range_a", [0, 0])
+                    rb = seg.get("range_b", [0, 0])
+                    label = (
+                        f"P{seg.get('path_a', '?')}@{float(ra[0]):.0f}-{float(ra[1]):.0f}% ≈ "
+                        f"P{seg.get('path_b', '?')}@{float(rb[0]):.0f}-{float(rb[1]):.0f}%"
+                    )
+                lines.append(f"  - {label}")
+        else:
+            lines.append("  - (none)")
+
+    matrix = summary.get("slot_coverage_matrix")
+    if matrix is not None:
+        lines.append(
+            "Slot Coverage Matrix (C=slot center, R=default rally/nearest path point; "
+            "ids@distance px; 160=standard, +180=long-only slots; first 4/list, full in JSON):"
+        )
+        if matrix:
+            for row in matrix:
+                sid = row.get("slot_id", "?")
+                center = row.get("center") or {}
+                rally = row.get("rally") or {}
+                c_std = center.get("covered_std_160") or []
+                c_long = center.get("covered_long_180") or []
+                c_std_ids = {str(it.get("slot_id")) for it in c_std}
+                c_add = [it for it in c_long if str(it.get("slot_id")) not in c_std_ids]
+                r_std = rally.get("covered_std_160") or []
+                r_long = rally.get("covered_long_180") or []
+                r_std_ids = {str(it.get("slot_id")) for it in r_std}
+                r_add = [it for it in r_long if str(it.get("slot_id")) not in r_std_ids]
+                try:
+                    rpct = float(rally.get("progress_pct", 0.0))
+                except (TypeError, ValueError):
+                    rpct = 0.0
+                lines.append(
+                    f"  - s{sid} C160:[{_guide_slot_dist_list(c_std)}] "
+                    f"+180:[{_guide_slot_dist_list(c_add)}] | "
+                    f"R@P{rally.get('path_id', '?')}@{rpct:.0f}% 160:[{_guide_slot_dist_list(r_std)}] "
+                    f"+180:[{_guide_slot_dist_list(r_add)}]"
+                )
+        else:
+            lines.append("  - (none)")
+
+    density = summary.get("segment_slot_density")
+    if density is not None:
+        lines.append(
+            "Segment Slot Density (std160 slots per 10% road bucket; *=HIGH overlap >=4; [slot ids]):"
+        )
+        if density:
+            grouped: dict[Any, list[dict[str, Any]]] = {}
+            for row in density:
+                grouped.setdefault(row.get("path_id"), []).append(row)
+            for pid in sorted(grouped, key=lambda x: (int(x) if str(x).isdigit() else 999, str(x))):
+                rows = sorted(grouped[pid], key=lambda r: float(r.get("start_pct", 0.0)))
+                bucket_parts: list[str] = []
+                for row in rows:
+                    ids = row.get("slot_ids") or []
+                    cnt = int(row.get("slot_count", len(ids)) or 0)
+                    mark = "*" if row.get("density") == "HIGH" or row.get("high_overlap") or cnt >= 4 else ""
+                    id_str = ",".join(f"s{x}" for x in ids) if ids else "-"
+                    start = int(float(row.get("start_pct", 0.0)))
+                    end = int(float(row.get("end_pct", 0.0)))
+                    bucket_parts.append(f"{start}-{end}:{cnt}{mark}[{id_str}]")
+                lines.append(f"  - P{pid}: " + " ".join(bucket_parts))
+        else:
+            lines.append("  - (none)")
+    return lines
+
+
 def render_map_reading_guide(summary: dict[str, Any], image_path: str | Path) -> str:
     """Structured text reading guide paired with `map_LXX.png` for LLM inspection."""
     paths = summary.get("paths", [])
@@ -753,6 +848,7 @@ def render_map_reading_guide(summary: dict[str, Any], image_path: str | Path) ->
         summary.get("flow_summary", ""),
         f"Top Kill Zones: {top_kz}",
     ])
+    lines.extend(_render_map_geometry_sections(summary))
     return "\n".join(lines)
 
 

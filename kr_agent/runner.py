@@ -6,6 +6,7 @@ and outputs a structured RunReport suitable for LLM post-mortem refinement.
 
 from __future__ import annotations
 
+import math
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -49,6 +50,44 @@ def _victory_status(level_mode: int, stars: int, lives_left: int) -> str:
     return f"VICTORY ({stars} stars, {lives_left} lives left)"
 
 
+def _within_range(
+    px: float,
+    py: float,
+    cx: float,
+    cy: float,
+    radius: float,
+    aspect: float,
+) -> bool:
+    """Same range ellipse as StaticMapAnalyzer.compute_coverage."""
+    if radius <= 0:
+        return False
+    dx = (px - cx) / radius
+    dy = (py - cy) / max(1e-6, radius * aspect)
+    return (dx * dx + dy * dy) <= 1.0
+
+
+def _pick_hp_sample_indices(points: list[dict[str, Any]], max_samples: int = 6) -> list[int]:
+    """Choose 4-6 representative track indices, keeping blocked transitions."""
+    n = len(points)
+    if n <= max_samples:
+        return list(range(n))
+    must: set[int] = {0, n - 1}
+    for i in range(1, n):
+        if bool(points[i].get("blocked")) != bool(points[i - 1].get("blocked")):
+            must.add(i)
+    if len(must) >= max_samples:
+        ordered = sorted(must)
+        return sorted({ordered[int(round(k * (len(ordered) - 1) / (max_samples - 1)))] for k in range(max_samples)})
+    chosen = set(must)
+    # Fill remaining slots with evenly-spaced sample indices.
+    for k in range(max_samples):
+        if len(chosen) >= max_samples:
+            break
+        idx = int(round(k * (n - 1) / (max_samples - 1)))
+        chosen.add(idx)
+    return sorted(chosen)
+
+
 @dataclass
 class RunReport:
     level_idx: int
@@ -78,6 +117,9 @@ class RunReport:
     hero_telemetry: dict[str, Any] = field(default_factory=dict)
     loadout_applied: dict[str, Any] | None = None
     fire_rain_casts: list[dict[str, Any]] = field(default_factory=list)
+    reinforcement_casts: list[dict[str, Any]] = field(default_factory=list)
+    leak_forensics: list[dict[str, Any]] = field(default_factory=list)
+    economy_ledger: list[dict[str, Any]] = field(default_factory=list)
     wave_snapshots: list[dict[str, Any]] = field(default_factory=list)
     time_slice_snapshots: list[dict[str, Any]] = field(default_factory=list)
     locked_hero: bool = False
@@ -119,6 +161,9 @@ class RunReport:
             "hero_telemetry": self.hero_telemetry,
             "loadout_applied": self.loadout_applied,
             "fire_rain_casts": self.fire_rain_casts,
+            "reinforcement_casts": self.reinforcement_casts,
+            "leak_forensics": self.leak_forensics,
+            "economy_ledger": self.economy_ledger,
             "wave_snapshots": self.wave_snapshots,
             "time_slice_snapshots": self.time_slice_snapshots,
             "locked_hero": self.locked_hero,
@@ -130,6 +175,231 @@ class RunReport:
             "runtime_errors": self.runtime_errors,
             "aborted_reason": self.aborted_reason,
         }
+
+    def _leak_forensics_markdown(self, limit: int | None = 5) -> list[str]:
+        lines = ["## Leak Forensics"]
+        records = self.leak_forensics or []
+        if not records:
+            lines.append("- (no leak forensic records)")
+            return lines
+        shown = records if limit is None else records[: max(0, int(limit))]
+        for rec in shown:
+            t_parts: list[str] = []
+            for tower in rec.get("towers_traversed") or []:
+                sid = tower.get("slot_id", "?")
+                ttype = tower.get("tower_type", "?")
+                lvl = tower.get("level", 1)
+                if tower.get("duration_s") is not None:
+                    detail = f"{float(tower.get('duration_s', 0.0) or 0.0):.1f}s"
+                else:
+                    detail = f"{int(tower.get('ticks_in_range', 0) or 0)}t"
+                t_parts.append(f"s{sid}:{ttype} L{lvl}({detail})")
+            towers_txt = ", ".join(t_parts) or "none"
+
+            fr = rec.get("nearby_fire_rains") or []
+            rnf = rec.get("nearby_reinforcements") or []
+
+            def _min_dist(items: list[dict[str, Any]]) -> float | None:
+                vals: list[float] = []
+                for item in items:
+                    try:
+                        vals.append(float(item.get("min_distance_px")))
+                    except (TypeError, ValueError):
+                        pass
+                return min(vals) if vals else None
+
+            fr_min = _min_dist(fr)
+            rnf_min = _min_dist(rnf)
+            if fr_min is not None:
+                fr_near = sum(1 for item in fr if item.get("within_85px"))
+                fr_txt = f"{len(fr)} cast(s), min={fr_min:.0f}px, in85={fr_near}"
+            else:
+                fr_txt = f"{len(fr)} cast(s)"
+            if rnf_min is not None:
+                rnf_near = sum(1 for item in rnf if item.get("within_90px"))
+                rnf_txt = f"{len(rnf)} cast(s), min={rnf_min:.0f}px, in90={rnf_near}"
+            else:
+                rnf_txt = f"{len(rnf)} cast(s)"
+
+            hp_bits: list[str] = []
+            for sample in (rec.get("hp_samples") or [])[:6]:
+                try:
+                    hp_bits.append(
+                        f"{float(sample[0]):.0f}s/{float(sample[1]):.0f}%/{float(sample[2]):.0f}hp/"
+                        f"{'B' if sample[3] else 'U'}"
+                    )
+                except (IndexError, TypeError, ValueError):
+                    continue
+            hp_txt = " ".join(hp_bits) or "n/a"
+
+            try:
+                leak_wave = int(rec.get("leak_wave", 0) or 0)
+                leak_time = float(rec.get("leak_time", 0.0) or 0.0)
+                progress = float(rec.get("progress", 0.0) or 0.0)
+                hp_left = float(rec.get("hp_left", 0.0) or 0.0)
+                hp_max = float(rec.get("hp_max", 0.0) or 0.0)
+                unblocked = float(rec.get("unblocked_duration_s", 0.0) or 0.0)
+                first_unblocked = float(rec.get("first_unblocked_t", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                leak_wave, leak_time, progress = 0, 0.0, 0.0
+                hp_left, hp_max, unblocked, first_unblocked = 0.0, 0.0, 0.0, 0.0
+            lines.append(
+                f"- W{leak_wave:02d}@{leak_time:.1f}s `{rec.get('name', '?')}` "
+                f"id={rec.get('enemy_id', '?')} (spawn W{rec.get('spawn_wave', '?')}) "
+                f"P{rec.get('path_idx', '?')}@{progress:.1f}% hp={hp_left:.0f}/{hp_max:.0f} | "
+                f"unblocked={unblocked:.1f}s (since {first_unblocked:.1f}s) | "
+                f"towers: {towers_txt} | FR: {fr_txt} | RNF: {rnf_txt} | hp: {hp_txt}"
+            )
+        if limit is not None and len(records) > max(0, int(limit)):
+            lines.append(f"- (+{len(records) - int(limit)} more leak forensic record(s) in report.json)")
+        return lines
+
+    def _economy_ledger_markdown(self) -> list[str]:
+        lines = ["## Economy & Wave-Call Ledger"]
+        rows = self.economy_ledger or []
+        if not rows:
+            lines.append("- (no economy ledger)")
+            return lines
+        lines.append(
+            "Call columns describe calling the NEXT wave during that row's wave "
+            "(wave 0 = preparation phase)."
+        )
+        lines.append(
+            "| Wave | start_gold | end_gold | spent_gold | earned_total | early_called | "
+            "early_call_bonus_est | can_call_window_s | call_delay_s | rain_cd_saved_s |"
+        )
+        lines.append("| :-: | ---: | ---: | ---: | ---: | :-: | ---: | ---: | ---: | ---: |")
+        for row in rows:
+            delay = row.get("call_delay_s")
+            delay_txt = "-" if delay is None else f"{float(delay):.1f}"
+            try:
+                wave = int(row.get("wave", 0) or 0)
+            except (TypeError, ValueError):
+                wave = 0
+            lines.append(
+                f"| W{wave:02d} | {int(row.get('start_gold', 0) or 0)} | "
+                f"{int(row.get('end_gold', 0) or 0)} | {int(row.get('spent_gold', 0) or 0)} | "
+                f"{int(row.get('earned_total', 0) or 0)} | "
+                f"{'yes' if row.get('early_called') else '-'} | "
+                f"{int(row.get('early_call_bonus_est', 0) or 0)} | "
+                f"{float(row.get('can_call_window_s', 0.0) or 0.0):.1f} | {delay_txt} | "
+                f"{float(row.get('rain_cd_saved_s', 0.0) or 0.0):.1f} |"
+            )
+        return lines
+
+    def _power_telemetry_markdown(self, *, detailed: bool = False) -> list[str]:
+        lines = ["## Power Telemetry"]
+        fr = self.fire_rain_casts or []
+        rnf = self.reinforcement_casts or []
+        if not fr and not rnf and not self.power_telemetry:
+            lines.append("- (no power telemetry)")
+            return lines
+
+        if fr:
+            hp_total = sum(float(c.get("hp_removed", 0.0) or 0.0) for c in fr)
+            kills_total = sum(int(c.get("kills", 0) or 0) for c in fr)
+            hit_total = 0
+            future_leak_casts = 0
+            for cast in fr:
+                hs = cast.get("hit_summary") or {}
+                ids = cast.get("hit_enemy_ids") or []
+                hit_total += int(hs.get("hit_count", len(ids)) or 0)
+                if hs.get("contains_future_leak"):
+                    future_leak_casts += 1
+            lines.append(
+                f"- fire_rain: casts={len(fr)}, hp_removed={hp_total:.0f}, kills={kills_total}, "
+                f"hit_enemy_ids_total={hit_total}, casts_hitting_future_leak={future_leak_casts}"
+            )
+        elif "fire_rain" in self.power_telemetry:
+            stats = self.power_telemetry["fire_rain"]
+            parts = [f"casts={stats.get('casts', 0)}", f"idle_ready={stats.get('idle_ready_pct', 0.0)}%"]
+            if "avg_hp_removed" in stats:
+                parts.append(f"avg_dmg={stats['avg_hp_removed']:.0f}hp")
+            if "avg_kills" in stats:
+                parts.append(f"avg_kills={stats['avg_kills']:.1f}")
+            lines.append("- fire_rain: " + ", ".join(parts) + " (legacy aggregate only)")
+
+        if rnf:
+            near_total = sum(int(c.get("nearby_enemies", 0) or 0) for c in rnf)
+            with_enemies = sum(1 for c in rnf if int(c.get("nearby_enemies", 0) or 0) > 0)
+            lines.append(
+                f"- reinforcements: casts={len(rnf)}, "
+                f"avg_nearby_enemies={near_total / len(rnf):.1f}, "
+                f"casts_with_nearby_enemies={with_enemies}"
+            )
+        elif "reinforcements" in self.power_telemetry:
+            stats = self.power_telemetry["reinforcements"]
+            lines.append(
+                f"- reinforcements: casts={stats.get('casts', 0)}, "
+                f"idle_ready={stats.get('idle_ready_pct', 0.0)}% (legacy aggregate only)"
+            )
+
+        other_powers = [
+            pid for pid in sorted(self.power_telemetry)
+            if pid not in ("fire_rain", "reinforcements")
+        ]
+        if other_powers:
+            bits = []
+            for pid in other_powers:
+                st = self.power_telemetry.get(pid) or {}
+                bits.append(f"{pid}(casts={st.get('casts', 0)}, idle_ready={st.get('idle_ready_pct', 0)}%)")
+            lines.append("- other_powers: " + ", ".join(bits))
+
+        if fr:
+            shown_fr = fr if detailed else fr[:10]
+            lines.append("- Fire Rain casts:")
+            for cast in shown_fr:
+                hs = cast.get("hit_summary") or {}
+                ids = cast.get("hit_enemy_ids") or []
+                try:
+                    hit_txt = ",".join(str(int(x)) for x in ids[:10])
+                except (TypeError, ValueError):
+                    hit_txt = ",".join(str(x) for x in ids[:10])
+                if len(ids) > 10:
+                    hit_txt += f",+{len(ids) - 10}"
+                try:
+                    cast_line_t = float(cast.get("tick_ts", 0.0) or 0.0)
+                    hp_removed = float(cast.get("hp_removed", 0.0) or 0.0)
+                    kill_n = int(cast.get("kills", 0) or 0)
+                    path_id = cast.get("path_id", "?")
+                    pct = float(cast.get("progress_pct", 0.0) or 0.0)
+                    wave_n = int(cast.get("wave", 0) or 0)
+                except (TypeError, ValueError):
+                    cast_line_t, hp_removed, kill_n, path_id, pct, wave_n = 0.0, 0.0, 0, "?", 0.0, 0
+                leak_flag = " leak_hit=yes" if hs.get("contains_future_leak") else ""
+                lines.append(
+                    f"  - W{wave_n:02d}@{cast_line_t:.1f}s P{path_id}@{pct:.1f}%: "
+                    f"{hp_removed:.0f}hp/{kill_n}k hits={hs.get('hit_count', len(ids))} "
+                    f"ids=[{hit_txt or '-'}]{leak_flag}"
+                )
+            if len(fr) > len(shown_fr):
+                lines.append(f"  - (+{len(fr) - len(shown_fr)} more Fire Rain casts in report.json)")
+
+        if rnf:
+            shown_rnf = rnf if detailed else rnf[:10]
+            lines.append("- Reinforcement casts:")
+            for cast in shown_rnf:
+                try:
+                    cast_t = float(cast.get("t", 0.0) or 0.0)
+                    wave_n = int(cast.get("wave", 0) or 0)
+                    path_id = cast.get("path_idx", "?")
+                    pct = float(cast.get("progress", 0.0) or 0.0)
+                    x = float(cast.get("x", 0.0) or 0.0)
+                    y = float(cast.get("y", 0.0) or 0.0)
+                    near = int(cast.get("nearby_enemies", 0) or 0)
+                except (TypeError, ValueError):
+                    cast_t, wave_n, path_id, pct, x, y, near = 0.0, 0, "?", 0.0, 0.0, 0.0, 0
+                lines.append(
+                    f"  - W{wave_n:02d}@{cast_t:.1f}s P{path_id}@{pct:.1f}% "
+                    f"({x:.0f},{y:.0f}) nearby_90px={near}"
+                )
+            if len(rnf) > len(shown_rnf):
+                lines.append(f"  - (+{len(rnf) - len(shown_rnf)} more Reinforcement casts in report.json)")
+        return lines
+
+    def to_markdown(self) -> str:
+        """Return the complete Markdown post-mortem (alias of prompt summary)."""
+        return self.to_prompt_summary()
 
     def to_prompt_summary(self) -> str:
         """Render a thorough, concise post-mortem report for LLM strategy refinement."""
@@ -366,6 +636,12 @@ class RunReport:
                     f"  - W{ws['wave']:02d} (dur={dur_str}, lives={ws['lives']}, gold={ws['gold']}g, "
                     f"empty={ws.get('empty_slots', '?')}){leak_str}{spawn_str}{act_str}{fr_str}{pwr_str}"
                 )
+        lines.append("")
+        lines.extend(self._leak_forensics_markdown())
+        lines.append("")
+        lines.extend(self._economy_ledger_markdown())
+        lines.append("")
+        lines.extend(self._power_telemetry_markdown())
         if self.battle_map_path:
             lines.append(
                 render_battle_reading_guide(
@@ -605,7 +881,28 @@ class StrategyRunner:
         pending_fr: list[dict[str, Any]] = []
         cast_results: dict[str, list[tuple[float, int]]] = {}  # power_id -> [(hp_removed, kills)]
         fire_rain_casts: list[dict[str, Any]] = []
+        offensive_casts_live: list[dict[str, Any]] = []
+        reinforcement_casts: list[dict[str, Any]] = []
         has_hero = False
+
+        # P1 Leak Forensics: ~25s per-enemy world-space trajectory window.
+        # Each point: t, wave, path_idx, progress, x, y, hp, hp_max, blocked,
+        # covering_towers (slot ids whose live range ellipse contains the enemy).
+        enemy_tracks: dict[int, list[dict[str, Any]]] = {}
+        enemy_meta: dict[int, dict[str, Any]] = {}
+        prev_raw_enemy_map: dict[int, dict[str, Any]] = {}
+        tower_seen_state: dict[str, dict[str, Any]] = {}
+        leak_forensics: list[dict[str, Any]] = []
+        leaked_enemy_ids: set[int] = set()
+
+        # P1 Economy / early-call ledger (one row per observed wave).
+        economy_by_wave: dict[int, dict[str, Any]] = {}
+        econ_internal: dict[int, dict[str, Any]] = {}
+        econ_prev_gold: int | None = None
+        econ_prev_tick: float | None = None
+        econ_prev_wave: int | None = None
+        econ_prev_can_call = False
+        pending_call_evals: list[dict[str, Any]] = []
 
         # Hero telemetry
         hero_template = ""
@@ -636,6 +933,202 @@ class StrategyRunner:
                     gold_idle_streaks.append(idle_streak)
                 idle_streak = None
 
+        def _ensure_ledger(w_idx: int, start_gold: int) -> dict[str, Any]:
+            row_l = economy_by_wave.get(w_idx)
+            if row_l is None:
+                row_l = {
+                    "wave": int(w_idx),
+                    "start_gold": int(start_gold),
+                    "end_gold": int(start_gold),
+                    "spent_gold": 0,
+                    "earned_total": 0,
+                    "early_called": False,
+                    "early_call_bonus_est": 0,
+                    "can_call_window_s": 0.0,
+                    "call_delay_s": None,
+                    "rain_cd_saved_s": 0.0,
+                }
+                economy_by_wave[w_idx] = row_l
+                econ_internal[w_idx] = {"first_can_call_t": None}
+            return row_l
+
+        def _build_leak_forensic(
+            eid: int, leak_time: float, leak_wave: int, raw_info: dict[str, Any]
+        ) -> dict[str, Any]:
+            track = list(enemy_tracks.get(eid) or [])
+            window = [
+                p for p in track
+                if leak_time - 20.0 <= float(p["t"]) <= leak_time
+            ]
+            pts = window if window else track[-1:]
+            last = pts[-1] if pts else {}
+            meta = enemy_meta.get(eid) or {}
+            raw_tmpl = str(
+                meta.get("template_name")
+                or raw_info.get("template_name")
+                or "unknown"
+            )
+            short_name = str(meta.get("name") or raw_tmpl.replace("enemy_", ""))
+            path_idx = int(last.get("path_idx", raw_info.get("path_id", 1)) or 1)
+            if last:
+                progress = float(last.get("progress", 0.0) or 0.0)
+                hp_left = float(last.get("hp", 0.0) or 0.0)
+                hp_max = float(last.get("hp_max", 0.0) or 0.0)
+            else:
+                progress = analyzer.node_to_progress(path_idx, int(raw_info.get("node_idx", 1) or 1))
+                hp_left = float(raw_info.get("hp", 0.0) or 0.0)
+                hp_max = float(raw_info.get("hp_max", hp_left) or hp_left)
+
+            # Last time the enemy transitioned from blocked -> unblocked. If it
+            # was never blocked inside the forensic window, use window entry.
+            if pts:
+                if not any(bool(p.get("blocked")) for p in pts):
+                    first_unblocked_t = float(pts[0]["t"])
+                else:
+                    last_blocked_i = max(
+                        i for i, p in enumerate(pts) if bool(p.get("blocked"))
+                    )
+                    after_pts = [p for p in pts[last_blocked_i + 1:] if not bool(p.get("blocked"))]
+                    first_unblocked_t = float(after_pts[0]["t"]) if after_pts else float(leak_time)
+                unblocked_duration_s = max(0.0, float(leak_time) - first_unblocked_t)
+            else:
+                first_unblocked_t = float(leak_time)
+                unblocked_duration_s = 0.0
+
+            hp_samples = []
+            for idx in _pick_hp_sample_indices(pts):
+                p = pts[idx]
+                hp_samples.append([
+                    round(float(p["t"]), 1),
+                    round(float(p["progress"]), 1),
+                    round(float(p["hp"]), 1),
+                    bool(p.get("blocked")),
+                ])
+
+            tower_acc: dict[str, dict[str, Any]] = {}
+            for p in pts:
+                for raw_sid in p.get("covering_towers") or []:
+                    sid_t = str(raw_sid)
+                    acc = tower_acc.get(sid_t)
+                    if acc is None:
+                        info_t = tower_seen_state.get(sid_t) or {}
+                        acc = {
+                            "slot_id": sid_t,
+                            "tower_type": str(info_t.get("tower_type") or "unknown"),
+                            "level": int(info_t.get("level", 1) or 1),
+                            "ticks_in_range": 0,
+                            "_first_t": float(p["t"]),
+                            "_last_t": float(p["t"]),
+                        }
+                        tower_acc[sid_t] = acc
+                    acc["ticks_in_range"] = int(acc["ticks_in_range"]) + 1
+                    acc["_last_t"] = max(float(acc["_last_t"]), float(p["t"]))
+            towers_traversed: list[dict[str, Any]] = []
+            for sid_t, acc in sorted(
+                tower_acc.items(),
+                key=lambda kv: (
+                    float(kv[1]["_first_t"]),
+                    (0, int(kv[0])) if str(kv[0]).isdigit() else (1, str(kv[0])),
+                ),
+            ):
+                dur_t = max(0.0, float(acc["_last_t"]) - float(acc["_first_t"]))
+                towers_traversed.append({
+                    "slot_id": sid_t,
+                    "tower_type": acc["tower_type"],
+                    "level": int(acc["level"]),
+                    "ticks_in_range": int(acc["ticks_in_range"]),
+                    "duration_s": round(dur_t, 1),
+                    "first_t": round(float(acc["_first_t"]), 1),
+                    "last_t": round(float(acc["_last_t"]), 1),
+                })
+
+            def _min_dist_to_track(
+                px: float, py: float, after_t: float, before_t: float
+            ) -> float | None:
+                candidates = [
+                    p for p in track
+                    if after_t - 1e-6 <= float(p["t"]) <= before_t + 1e-6
+                ]
+                if not candidates:
+                    candidates = [p for p in track if float(p["t"]) <= before_t + 1e-6] or track
+                if not candidates:
+                    return None
+                return min(
+                    math.hypot(float(p["x"]) - px, float(p["y"]) - py)
+                    for p in candidates
+                )
+
+            nearby_fire_rains: list[dict[str, Any]] = []
+            for ev in offensive_casts_live:
+                ev_t = float(ev.get("t", 0.0) or 0.0)
+                if ev_t < leak_time - 20.0 - 1e-6 or ev_t > leak_time + 1e-6:
+                    continue
+                ev_x, ev_y = float(ev.get("x", 0.0) or 0.0), float(ev.get("y", 0.0) or 0.0)
+                min_d = _min_dist_to_track(ev_x, ev_y, ev_t, leak_time)
+                if min_d is None:
+                    continue
+                nearby_fire_rains.append({
+                    "t": round(ev_t, 2),
+                    "wave": int(ev.get("wave", 0) or 0),
+                    "power_id": str(ev.get("power_id", "fire_rain")),
+                    "path_id": int(ev.get("path_id", 1) or 1),
+                    "progress_pct": round(float(ev.get("progress_pct", 0.0) or 0.0), 1),
+                    "x": round(ev_x, 1),
+                    "y": round(ev_y, 1),
+                    "min_distance_px": round(min_d, 1),
+                    "within_85px": bool(min_d <= 85.0),
+                    "radius_px": 85.0,
+                })
+
+            nearby_reinforcements: list[dict[str, Any]] = []
+            for cast in reinforcement_casts:
+                cast_t = float(cast.get("t", 0.0) or 0.0)
+                if cast_t < leak_time - 20.0 - 1e-6 or cast_t > leak_time + 1e-6:
+                    continue
+                cast_x, cast_y = float(cast.get("x", 0.0) or 0.0), float(cast.get("y", 0.0) or 0.0)
+                min_d = _min_dist_to_track(cast_x, cast_y, cast_t, leak_time)
+                at_cast_pts = [p for p in track if float(p["t"]) <= cast_t + 1e-6] or track[:1]
+                at_cast_d = (
+                    math.hypot(float(at_cast_pts[-1]["x"]) - cast_x, float(at_cast_pts[-1]["y"]) - cast_y)
+                    if at_cast_pts else None
+                )
+                if min_d is None:
+                    continue
+                nearby_reinforcements.append({
+                    "t": round(cast_t, 2),
+                    "wave": int(cast.get("wave", 0) or 0),
+                    "path_idx": int(cast.get("path_idx", 1) or 1),
+                    "progress": round(float(cast.get("progress", 0.0) or 0.0), 1),
+                    "x": round(cast_x, 1),
+                    "y": round(cast_y, 1),
+                    "nearby_enemies": int(cast.get("nearby_enemies", 0) or 0),
+                    "distance_at_cast_px": None if at_cast_d is None else round(at_cast_d, 1),
+                    "min_distance_px": round(min_d, 1),
+                    "within_90px": bool(min_d <= 90.0),
+                })
+
+            record = {
+                "enemy_id": int(eid),
+                "name": short_name,
+                "template_name": raw_tmpl,
+                "spawn_wave": int(meta.get("spawn_wave", enemy_spawn_wave.get(eid, leak_wave)) or leak_wave),
+                "leak_wave": int(leak_wave),
+                "leak_time": round(float(leak_time), 2),
+                "path_idx": path_idx,
+                "progress": round(progress, 1),
+                "hp_left": round(hp_left, 1),
+                "hp_max": round(hp_max, 1),
+                "first_unblocked_t": round(first_unblocked_t, 2),
+                "unblocked_duration_s": round(unblocked_duration_s, 2),
+                "hp_samples": hp_samples,
+                "towers_traversed": towers_traversed,
+                "nearby_fire_rains": nearby_fire_rains,
+                "nearby_reinforcements": nearby_reinforcements,
+            }
+            leak_forensics.append(record)
+            leaked_enemy_ids.add(int(eid))
+            return record
+
         while True:
             if runtime_errors and len(runtime_errors) >= 1 and last_wave == -1:
                 aborted_reason = "on_start_exception"
@@ -656,6 +1149,73 @@ class StrategyRunner:
             wave = int(macro["wave"])
             tick_ts = float(macro["tick_ts"])
             active_enemies = int(macro.get("active_enemies", 0))
+            can_call_now = bool(macro.get("can_call_next_wave", False))
+
+            # P1 economy ledger: close the prior wave's call-delay window when
+            # the next wave auto-spawns (explicit calls set it immediately).
+            if econ_prev_wave is not None and wave != econ_prev_wave:
+                prev_w = int(econ_prev_wave)
+                prev_row = economy_by_wave.get(prev_w)
+                prev_int = econ_internal.get(prev_w)
+                if (
+                    prev_row is not None
+                    and prev_int is not None
+                    and prev_row.get("call_delay_s") is None
+                    and prev_int.get("first_can_call_t") is not None
+                ):
+                    prev_row["call_delay_s"] = round(
+                        max(0.0, tick_ts - float(prev_int["first_can_call_t"])), 1
+                    )
+            econ_row = _ensure_ledger(wave, gold)
+            if econ_prev_wave == wave and econ_prev_gold is not None:
+                gold_delta = gold - int(econ_prev_gold)
+                if gold_delta > 0:
+                    econ_row["earned_total"] = int(econ_row["earned_total"]) + gold_delta
+                elif gold_delta < 0:
+                    econ_row["spent_gold"] = int(econ_row["spent_gold"]) + (-gold_delta)
+                if econ_prev_can_call and econ_prev_tick is not None:
+                    econ_row["can_call_window_s"] = round(
+                        float(econ_row["can_call_window_s"])
+                        + max(0.0, tick_ts - float(econ_prev_tick)),
+                        2,
+                    )
+            econ_row["end_gold"] = int(gold)
+            if can_call_now and econ_internal[wave].get("first_can_call_t") is None:
+                econ_internal[wave]["first_can_call_t"] = tick_ts
+
+            # Resolve call-bonus / fire-rain-cooldown deltas on the first
+            # subsequent tick after an explicit call_next_wave action.
+            if pending_call_evals:
+                still_pending_calls: list[dict[str, Any]] = []
+                for pc in pending_call_evals:
+                    if tick_ts > float(pc["call_t"]) + 1e-6:
+                        pc_row = economy_by_wave.get(int(pc["wave"]))
+                        if pc_row is not None:
+                            delta_call = gold - int(pc["gold_before"])
+                            if delta_call > 0:
+                                pc_row["early_call_bonus_est"] = (
+                                    int(pc_row["early_call_bonus_est"]) + int(round(delta_call))
+                                )
+                            rain_after: float | None = None
+                            for p_after in snapshot.get("powers", []):
+                                if str(p_after.get("id")) == "fire_rain":
+                                    rain_after = float(p_after.get("cooldown_remaining", 0.0) or 0.0)
+                                    break
+                            if pc.get("rain_before") is not None and rain_after is not None:
+                                elapsed_call = max(0.0, tick_ts - float(pc["call_t"]))
+                                saved_cd = max(
+                                    0.0, float(pc["rain_before"]) - rain_after - elapsed_call
+                                )
+                                pc_row["rain_cd_saved_s"] = round(
+                                    float(pc_row["rain_cd_saved_s"]) + saved_cd, 2
+                                )
+                    else:
+                        still_pending_calls.append(pc)
+                pending_call_evals = still_pending_calls
+            econ_prev_gold = gold
+            econ_prev_tick = tick_ts
+            econ_prev_wave = wave
+            econ_prev_can_call = can_call_now
 
             h_snap = snapshot.get("hero")
             if h_snap is not None:
@@ -687,9 +1247,11 @@ class StrategyRunner:
 
             # Track unique enemies spawned per wave + current enemy HP map for Fire Rain eval
             cur_enemy_hp: dict[int, float] = {}
+            cur_raw_enemy_map: dict[int, dict[str, Any]] = {}
             for e in raw_state.get("enemies", []):
                 eid = int(e["id"])
                 cur_enemy_hp[eid] = float(e.get("hp", 0.0))
+                cur_raw_enemy_map[eid] = e
                 if eid not in seen_enemy_ids:
                     seen_enemy_ids.add(eid)
                     enemy_spawn_wave[eid] = wave
@@ -717,6 +1279,75 @@ class StrategyRunner:
                         if hp_m > int(enc["hp_max"]):
                             enc["hp_max"] = hp_m
 
+            # P1 trajectory window + live tower-coverage snapshot.
+            tower_infos: list[dict[str, Any]] = []
+            for t_s in snapshot.get("towers", []):
+                sid_t = str(t_s["slot_id"])
+                lvl_t = int(t_s.get("level", 1) or 1)
+                fam_t = str(t_s.get("family") or "")
+                tower_seen_state[sid_t] = {
+                    "tower_type": str(t_s.get("type") or t_s.get("template") or fam_t or "unknown"),
+                    "level": lvl_t,
+                    "template": t_s.get("template"),
+                }
+                if t_s.get("is_building"):
+                    continue
+                raw_slot = analyzer.slots.get(sid_t)
+                if not raw_slot:
+                    continue
+                # Standard 160px range; L2+ archers use their 180px long range.
+                range_px = 180.0 if fam_t == "archer" and lvl_t >= 2 else 160.0
+                rcx = float(raw_slot["x"]) + float(raw_slot.get("range_offset_x", 0.0))
+                rcy = float(raw_slot["y"]) + float(raw_slot.get("range_offset_y", 12.0))
+                tower_infos.append({
+                    "slot_id": sid_t,
+                    "cx": rcx,
+                    "cy": rcy,
+                    "range": range_px,
+                })
+            for e in raw_state.get("enemies", []):
+                eid = int(e["id"])
+                epath = int(e.get("path_id", 1) or 1)
+                epct = analyzer.node_to_progress(epath, int(e.get("node_idx", 1) or 1))
+                ex, ey = float(e.get("x", 0.0) or 0.0), float(e.get("y", 0.0) or 0.0)
+                covering_ids = [
+                    ti["slot_id"]
+                    for ti in tower_infos
+                    if _within_range(ex, ey, ti["cx"], ti["cy"], ti["range"], analyzer.range_aspect)
+                ]
+                point = {
+                    "t": round(tick_ts, 2),
+                    "wave": int(wave),
+                    "path_idx": epath,
+                    "progress": round(float(epct), 2),
+                    "x": round(ex, 1),
+                    "y": round(ey, 1),
+                    "hp": round(float(e.get("hp", 0.0) or 0.0), 1),
+                    "hp_max": round(float(e.get("hp_max", e.get("hp", 0.0)) or 0.0), 1),
+                    "blocked": int(e.get("blocked_by", 0) or 0) > 0,
+                    "covering_towers": covering_ids,
+                }
+                track = enemy_tracks.setdefault(eid, [])
+                if track and abs(float(track[-1]["t"]) - tick_ts) < 1e-9:
+                    track[-1] = point
+                else:
+                    track.append(point)
+                if eid not in enemy_meta:
+                    raw_tmpl = str(e.get("template_name", "unknown"))
+                    enemy_meta[eid] = {
+                        "name": raw_tmpl.replace("enemy_", ""),
+                        "template_name": raw_tmpl,
+                        "spawn_wave": int(enemy_spawn_wave.get(eid, wave)),
+                        "hp_max": float(e.get("hp_max", e.get("hp", 0.0)) or 0.0),
+                    }
+            track_cutoff = tick_ts - 25.0
+            for eid in list(enemy_tracks.keys()):
+                track = enemy_tracks[eid]
+                while track and float(track[0]["t"]) < track_cutoff:
+                    track.pop(0)
+                if not track:
+                    enemy_tracks.pop(eid, None)
+
             # Evaluate pending Fire Rain casts once 3.5s game time has elapsed
             if pending_fr:
                 still_pending: list[dict[str, Any]] = []
@@ -724,13 +1355,16 @@ class StrategyRunner:
                     if tick_ts >= pfr["eval_ts"]:
                         hp_removed = 0.0
                         kills = 0
+                        hit_enemy_ids: list[int] = []
                         for eid, hp_before in pfr["targets"].items():
                             hp_after = cur_enemy_hp.get(eid)
                             if hp_after is None:
                                 hp_removed += hp_before
                                 kills += 1
+                                hit_enemy_ids.append(int(eid))
                             elif hp_after < hp_before:
                                 hp_removed += hp_before - hp_after
+                                hit_enemy_ids.append(int(eid))
                         cast_pid = str(pfr.get("power_id", "fire_rain"))
                         cast_results.setdefault(cast_pid, []).append((hp_removed, kills))
                         fire_rain_casts.append({
@@ -741,6 +1375,14 @@ class StrategyRunner:
                             "power_id": cast_pid,
                             "hp_removed": round(hp_removed, 0),
                             "kills": kills,
+                            "hit_enemy_ids": sorted(hit_enemy_ids),
+                            "hit_summary": {
+                                "hit_count": len(hit_enemy_ids),
+                                "kills": kills,
+                                "hp_removed": round(hp_removed, 0),
+                                "contains_future_leak": False,
+                                "future_leak_ids": [],
+                            },
                         })
                     else:
                         still_pending.append(pfr)
@@ -855,10 +1497,58 @@ class StrategyRunner:
                 b_leaks["leaks_summary"][key_str] = b_leaks["leaks_summary"].get(key_str, 0) + lost_now
                 b_leaks["lives_lost"] = int(b_leaks["lives_lost"]) + lost_now
 
+                # P1 leak forensics: enemies that disappeared this poll (or the
+                # previous high-threat fallback) get a structured last-20s record.
+                prev_high_ids: set[int] = set()
+                for th in last_high_threats:
+                    try:
+                        prev_high_ids.add(int(th.get("id")))
+                    except (TypeError, ValueError):
+                        pass
+                missing_candidates: list[tuple[float, int]] = []
+                for prev_eid, prev_e in prev_raw_enemy_map.items():
+                    if prev_eid in cur_raw_enemy_map:
+                        continue
+                    track_e = enemy_tracks.get(prev_eid) or []
+                    if track_e:
+                        last_prog = float(track_e[-1].get("progress", 0.0) or 0.0)
+                    else:
+                        last_prog = analyzer.node_to_progress(
+                            int(prev_e.get("path_id", 1) or 1),
+                            int(prev_e.get("node_idx", 1) or 1),
+                        )
+                    if prev_eid in prev_high_ids or last_prog >= 75.0:
+                        missing_candidates.append((last_prog, prev_eid))
+                missing_candidates.sort(key=lambda x: (-x[0], x[1]))
+                max_forensics = max(1, int(lost_now))
+                forensics_here: list[int] = []
+                for _, prev_eid in missing_candidates[:max_forensics]:
+                    if prev_eid in leaked_enemy_ids:
+                        continue
+                    _build_leak_forensic(
+                        prev_eid, tick_ts, wave, prev_raw_enemy_map.get(prev_eid) or {}
+                    )
+                    forensics_here.append(prev_eid)
+                if not forensics_here:
+                    for th in last_high_threats[:max_forensics]:
+                        try:
+                            tid = int(th.get("id"))
+                        except (TypeError, ValueError):
+                            continue
+                        if tid in leaked_enemy_ids or tid not in enemy_tracks:
+                            continue
+                        _build_leak_forensic(
+                            tid, tick_ts, wave, prev_raw_enemy_map.get(tid) or {}
+                        )
+                        forensics_here.append(tid)
+                        if len(forensics_here) >= max_forensics:
+                            break
+
             last_lives = lives
             last_high_threats = snapshot.get("high_threats", [])
             last_powers_ready = powers_ready
             last_barracks = cur_barracks
+            prev_raw_enemy_map = cur_raw_enemy_map
 
             # Record wave start snapshots (and backfill previous wave duration)
             if wave != last_wave:
@@ -961,12 +1651,35 @@ class StrategyRunner:
                         if act_n != "cast_hero_spell":
                             fr_pid = int(args_e.get("path_id", 1))
                             fr_pct = float(args_e.get("progress_pct", 50.0))
+                            try:
+                                fr_wx, fr_wy = analyzer.progress_to_world(fr_pid, fr_pct)
+                            except (TypeError, ValueError):
+                                fr_wx, fr_wy = 0.0, 0.0
+                            offensive_casts_live.append({
+                                "t": round(tick_ts, 2),
+                                "wave": int(wave),
+                                "power_id": cast_pid,
+                                "path_id": fr_pid,
+                                "progress_pct": round(fr_pct, 2),
+                                "x": round(fr_wx, 1),
+                                "y": round(fr_wy, 1),
+                            })
                             targets: dict[int, float] = {}
                             for e in raw_state.get("enemies", []):
-                                if int(e.get("path_id", 1)) == fr_pid:
-                                    epct = analyzer.node_to_progress(fr_pid, int(e.get("node_idx", 1)))
-                                    if abs(epct - fr_pct) <= 14.0:
-                                        targets[int(e["id"])] = float(e.get("hp", 0.0))
+                                epath_e = int(e.get("path_id", 1) or 1)
+                                same_lane_near = False
+                                if epath_e == fr_pid:
+                                    epct = analyzer.node_to_progress(fr_pid, int(e.get("node_idx", 1) or 1))
+                                    same_lane_near = abs(epct - fr_pct) <= 14.0
+                                try:
+                                    world_near = math.hypot(
+                                        float(e.get("x", 0.0) or 0.0) - fr_wx,
+                                        float(e.get("y", 0.0) or 0.0) - fr_wy,
+                                    ) <= 100.0
+                                except (TypeError, ValueError):
+                                    world_near = False
+                                if same_lane_near or world_near:
+                                    targets[int(e["id"])] = float(e.get("hp", 0.0) or 0.0)
                             pending_fr.append({
                                 "wave": wave,
                                 "cast_ts": tick_ts,
@@ -976,11 +1689,84 @@ class StrategyRunner:
                                 "eval_ts": tick_ts + 3.5,
                                 "targets": targets,
                             })
+                    elif act_n == "spawn_reinforcements":
+                        r_path = int(args_e.get("path_id", 1) or 1)
+                        r_pct = float(args_e.get("progress_pct", 50.0) or 50.0)
+                        try:
+                            r_wx, r_wy = analyzer.progress_to_world(r_path, r_pct)
+                        except (TypeError, ValueError):
+                            r_wx, r_wy = 0.0, 0.0
+                        nearby_ids: list[int] = []
+                        for e in raw_state.get("enemies", []):
+                            try:
+                                ex, ey = float(e.get("x", 0.0) or 0.0), float(e.get("y", 0.0) or 0.0)
+                            except (TypeError, ValueError):
+                                continue
+                            if math.hypot(ex - r_wx, ey - r_wy) <= 90.0:
+                                nearby_ids.append(int(e.get("id", 0)))
+                        reinforcement_casts.append({
+                            "t": round(tick_ts, 2),
+                            "wave": int(wave),
+                            "x": round(r_wx, 1),
+                            "y": round(r_wy, 1),
+                            "path_idx": r_path,
+                            "progress": round(r_pct, 1),
+                            "nearby_enemies": len(nearby_ids),
+                            "nearby_enemy_ids": nearby_ids,
+                        })
+                    elif act_n == "call_next_wave":
+                        call_row = economy_by_wave.get(wave) or _ensure_ledger(wave, gold)
+                        call_row["early_called"] = True
+                        if call_row.get("call_delay_s") is None:
+                            first_callable = (econ_internal.get(wave) or {}).get("first_can_call_t")
+                            if first_callable is not None:
+                                call_row["call_delay_s"] = round(
+                                    max(0.0, tick_ts - float(first_callable)), 2
+                                )
+                        rain_before: float | None = None
+                        for p_now in snapshot.get("powers", []):
+                            if str(p_now.get("id")) == "fire_rain":
+                                rain_before = float(p_now.get("cooldown_remaining", 0.0) or 0.0)
+                                break
+                        pending_call_evals.append({
+                            "wave": int(wave),
+                            "call_t": tick_ts,
+                            "gold_before": gold,
+                            "rain_before": rain_before,
+                        })
 
             time.sleep(self.poll_interval_s)
 
         final_ts = float(final_macro.get("tick_ts", 0.0))
         _flush_idle_streak(int(final_macro.get("wave", last_wave)), final_ts)
+
+        # P1: enrich Fire Rain hit summaries with whether a hit enemy leaked
+        # later (leak forensics are only known once the whole run is over).
+        for cast in fire_rain_casts:
+            hit_ids = [int(x) for x in (cast.get("hit_enemy_ids") or [])]
+            future_leak_ids = sorted(set(hit_ids) & leaked_enemy_ids)
+            hit_summary = cast.setdefault("hit_summary", {})
+            hit_summary.setdefault("hit_count", len(hit_ids))
+            hit_summary.setdefault("kills", int(cast.get("kills", 0) or 0))
+            hit_summary.setdefault("hp_removed", cast.get("hp_removed", 0))
+            hit_summary["contains_future_leak"] = bool(future_leak_ids)
+            hit_summary["future_leak_ids"] = future_leak_ids
+
+        economy_ledger: list[dict[str, Any]] = []
+        for w_idx in sorted(economy_by_wave.keys()):
+            row_e = dict(economy_by_wave[w_idx])
+            row_e["wave"] = int(w_idx)
+            row_e["start_gold"] = int(row_e.get("start_gold", 0) or 0)
+            row_e["end_gold"] = int(row_e.get("end_gold", 0) or 0)
+            row_e["spent_gold"] = int(row_e.get("spent_gold", 0) or 0)
+            row_e["earned_total"] = int(row_e.get("earned_total", 0) or 0)
+            row_e["early_called"] = bool(row_e.get("early_called", False))
+            row_e["early_call_bonus_est"] = int(row_e.get("early_call_bonus_est", 0) or 0)
+            row_e["can_call_window_s"] = round(float(row_e.get("can_call_window_s", 0.0) or 0.0), 1)
+            row_e["rain_cd_saved_s"] = round(float(row_e.get("rain_cd_saved_s", 0.0) or 0.0), 1)
+            if row_e.get("call_delay_s") is not None:
+                row_e["call_delay_s"] = round(float(row_e["call_delay_s"]), 1)
+            economy_ledger.append(row_e)
 
         if wave_snapshots and "duration_s" not in wave_snapshots[-1]:
             wave_snapshots[-1]["duration_s"] = round(
@@ -1201,6 +1987,12 @@ class StrategyRunner:
             hero_telemetry=hero_telemetry,
             loadout_applied=loadout_applied,
             fire_rain_casts=fire_rain_casts,
+            reinforcement_casts=reinforcement_casts,
+            leak_forensics=sorted(
+                leak_forensics,
+                key=lambda r: (float(r.get("leak_time", 0.0) or 0.0), int(r.get("enemy_id", 0) or 0)),
+            ),
+            economy_ledger=economy_ledger,
             wave_snapshots=wave_snapshots,
             time_slice_snapshots=time_slice_snapshots,
             locked_hero=bool(static_summary.get("locked_hero", False)),
